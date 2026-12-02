@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "SuperGrok sign-in",
-    "description": "Sign in to SuperGrok or X Premium from the Models settings page and show the remaining credit percent under the composer. No xAI API key."
+    "description": "Sign in to SuperGrok or X Premium from the Models settings page and show the remaining credit percent under the composer while the session uses Grok. No xAI API key."
   }
 }

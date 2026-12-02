@@ -10,8 +10,18 @@
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { homedir } from 'node:os'
-import type { Context } from '@deepseek-ai/cordis'
-import { ReasoningEffortId } from '@deepseek-ai/dsh-llm'
+interface AgentDefaultModelService {
+  currentSelection(): { provider: string, model: string }
+  saveSelection(selection: {
+    provider: string
+    model: string
+    reasoningEffort?: string
+  }): Promise<void>
+}
+
+interface DefaultModelContext {
+  get(name: 'agentDefaultModel'): AgentDefaultModelService | undefined
+}
 
 export const DEFAULT_DSH_PROVIDER = 'xai'
 export const DEFAULT_DSH_MODEL = 'grok-4.7'
@@ -117,7 +127,7 @@ export async function writeDshDefaultModelFile(
 }
 
 export async function applyDshDefaultModel(
-  ctx: Context | undefined,
+  ctx: DefaultModelContext | undefined,
   selection: DshDefaultModel = defaultModelSelection(),
   options: { onlyIfUnset?: boolean } = {},
 ): Promise<'service' | 'file' | 'unchanged'> {
@@ -136,7 +146,7 @@ export async function applyDshDefaultModel(
       model: selection.model,
       ...selection.reasoningEffort === undefined
         ? {}
-        : { reasoningEffort: ReasoningEffortId(selection.reasoningEffort) },
+        : { reasoningEffort: selection.reasoningEffort },
     })
     return 'service'
   }

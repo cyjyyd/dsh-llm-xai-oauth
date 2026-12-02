@@ -59,8 +59,11 @@ export {
   DEFAULT_UPSTREAM_BASE,
   getAccessToken,
   refreshAccessTokenAfterUnauthorized,
+  refreshGrantRejected,
   refreshStoredTokens,
   tokenNeedsRefresh,
+  tokenWasRejected,
+  rememberRejectedTokens,
   loadCanonicalTokens,
   loadStoredTokens,
 } from './oauth.js'
@@ -177,8 +180,12 @@ export const Config: z = z.object({
 })
 
 function resolveModels(models: readonly XaiCatalogModel[] | undefined): XaiCatalogModel[] {
+  // A volatile array with no schema default is `{}` until the user configures
+  // it. That is not a catalog, and treating it as one drops every declared
+  // window so the live 256K tier becomes the session meter.
+  const declared = Array.isArray(models) && models.length > 0 ? models : DEFAULT_MODELS
   const seen = new Set<string>()
-  return (models ?? DEFAULT_MODELS).map((model) => {
+  return declared.map((model) => {
     if (model.id.length === 0) throw new Error('llm-xai-oauth: catalog model ids must be non-empty')
     if (seen.has(model.id)) throw new Error(`llm-xai-oauth: duplicate catalog model "${model.id}"`)
     seen.add(model.id)
@@ -505,11 +512,15 @@ export function loginCommandText(status: PublicAccountStatus): string {
   if (status.phase === 'waiting') {
     return `SuperGrok login\nOpen: ${status.verificationUri ?? ''}\nCode: ${status.userCode ?? ''}`
   }
+  if (status.reauthorizationRequired === true) {
+    return 'The saved SuperGrok login has expired. Start sign-in again.'
+  }
   if (status.phase === 'signed-in') return 'SuperGrok is already signed in.'
   return status.message ?? 'SuperGrok login did not start.'
 }
 
 export function usageCommandText(status: PublicAccountStatus): string {
+  if (status.reauthorizationRequired === true) return 'The saved SuperGrok login has expired. Run /xai-login.'
   if (status.phase === 'signed-out' || status.phase === 'error') return 'SuperGrok is not signed in.'
   if (status.remainingPercent === undefined) return 'SuperGrok credit is temporarily unavailable.'
   const plan = status.plan === undefined ? '' : ` (${status.plan})`

@@ -10,8 +10,9 @@
  * grok-bridge, so an existing SuperGrok / X Premium login works without a
  * second browser dance.
  */
+import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
-import { mkdir, readFile, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { ProxyAgent, fetch as undiciFetch } from 'undici'
@@ -51,6 +52,56 @@ export interface AccessToken {
 }
 
 let inflightRefresh: Promise<StoredTokens> | undefined
+
+/** Filename (inside the auth directory) remembering grants the server rejected. */
+const REJECTED_FILENAME = 'rejected-tokens.json'
+
+function rejectedFile(config: OAuthConfig): string {
+  return join(dirname(config.authFile), REJECTED_FILENAME)
+}
+
+function tokenDigest(value: string): string {
+  return createHash('sha256').update(`dsh-xai-oauth:${value}`).digest('hex').slice(0, 32)
+}
+
+/**
+ * Digests of grants the authorization server permanently rejected.
+ *
+ * Without this record a deleted token file is not enough: the local search
+ * walks several grok-bridge / Grok CLI locations and would adopt the same
+ * dead token again, which is how a stale token kept blocking re-authorization.
+ */
+async function loadRejectedDigests(config: OAuthConfig): Promise<string[]> {
+  const raw = await readJson(rejectedFile(config))
+  const list = Array.isArray(raw?.rejected) ? raw.rejected : []
+  return list.filter((entry): entry is string => typeof entry === 'string')
+}
+
+/** True when this exact token pair was already rejected and can never work again. */
+export async function tokenWasRejected(config: OAuthConfig, tokens: StoredTokens): Promise<boolean> {
+  const digests = new Set(await loadRejectedDigests(config))
+  if (digests.size === 0) return false
+  if (digests.has(tokenDigest(tokens.accessToken))) return true
+  return tokens.refreshToken !== null && digests.has(tokenDigest(tokens.refreshToken))
+}
+
+export async function rememberRejectedTokens(config: OAuthConfig, tokens: StoredTokens): Promise<void> {
+  const digests = (await loadRejectedDigests(config)).filter(digest =>
+    digest !== tokenDigest(tokens.accessToken)
+    && digest !== (tokens.refreshToken === null ? undefined : tokenDigest(tokens.refreshToken)))
+  digests.push(tokenDigest(tokens.accessToken))
+  if (tokens.refreshToken !== null) digests.push(tokenDigest(tokens.refreshToken))
+  // Digests are 32 hex characters, so retaining every rejected grant stays
+  // small. Dropping the oldest would let that exact login be adopted again.
+  const kept = digests
+  try {
+    await mkdir(dirname(rejectedFile(config)), { recursive: true, mode: 0o700 })
+    await writeFile(rejectedFile(config), `${JSON.stringify({ rejected: kept }, null, 2)}\n`, { mode: 0o600 })
+  } catch {
+    // Best effort: the token files are still removed, so the next start fails
+    // its refresh again and takes this path once more.
+  }
+}
 
 export function defaultOAuthConfig(): OAuthConfig {
   const home = homedir()
@@ -108,11 +159,41 @@ export async function adoptTokens(
   }, tokens.refreshToken)
 }
 
+/**
+ * A refresh grant the authorization server has permanently rejected.
+ * The saved refresh token can never authorize again, so keeping the file
+ * makes every later login reuse it instead of starting a device grant.
+ */
+export function refreshGrantRejected(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error)
+  return /\binvalid_grant\b|\binvalid_token\b|refresh token.*(expired|revoked|invalid)/iu.test(message)
+}
+
+/** Remove one stale auth file. A missing file is already the desired state. */
+export async function discardAuthFile(path: string): Promise<void> {
+  await rm(path, { force: true })
+}
+
+export async function discardRejectedTokens(config: OAuthConfig, rejected?: StoredTokens): Promise<void> {
+  if (rejected !== undefined) await rememberRejectedTokens(config, rejected)
+  await Promise.all([
+    discardAuthFile(config.authFile),
+    discardAuthFile(config.grokCliAuthFile),
+  ])
+}
+
 export async function loadStoredTokens(config: OAuthConfig): Promise<StoredTokens | null> {
   const canonical = await loadCanonicalTokens(config)
-  if (canonical !== null) return canonical
+  if (canonical !== null && !await tokenWasRejected(config, canonical)) return canonical
+  if (canonical !== null) {
+    await discardRejectedTokens(config, canonical)
+    return null
+  }
   const discovered = await searchLocalTokens(config)
   if (discovered === null) return null
+  // Never re-adopt a grant the server already refused: that is what made a
+  // stale token survive every delete and keep the login button unreachable.
+  if (await tokenWasRejected(config, discovered)) return null
   try {
     return await adoptTokens(config, discovered)
   } catch {
@@ -225,8 +306,9 @@ export async function refreshTokens(
   if (!response.ok || access === '') {
     const error = typeof response.body.error === 'string' ? response.body.error : undefined
     const description = typeof response.body.error_description === 'string' ? response.body.error_description : undefined
+    const detail = [error, description].filter(Boolean).join(': ')
     throw new Error(
-      `xAI OAuth token refresh failed (HTTP ${response.status})${error || description ? `: ${[error, description].filter(Boolean).join(': ')}` : ''}`,
+      `xAI OAuth token refresh failed (HTTP ${response.status})${detail === '' ? '' : `: ${detail}`}`,
     )
   }
   return saveTokens(config, {
@@ -245,7 +327,9 @@ export function missingTokenError(): Error {
 
 export function tokenNeedsRefresh(tokens: StoredTokens, now = Date.now(), skewMs = REFRESH_SKEW_MS): boolean {
   if (tokens.refreshToken === null) return false
-  if (tokens.expiresAt === null) return false
+  // An old file may not record expiry. Verify it once through refresh instead
+  // of treating the unknown lifetime as still valid.
+  if (tokens.expiresAt === null) return true
   return tokens.expiresAt - now < skewMs
 }
 
@@ -261,6 +345,10 @@ export async function refreshStoredTokens(
   if (options.force !== true && !tokenNeedsRefresh(tokens)) return tokens
   if (inflightRefresh === undefined) {
     inflightRefresh = refreshTokens(config, tokens.refreshToken, tokens.clientId, options.signal)
+      .catch(async (error: unknown) => {
+        if (refreshGrantRejected(error)) await discardRejectedTokens(config, tokens)
+        throw error
+      })
       .finally(() => { inflightRefresh = undefined })
   }
   return inflightRefresh

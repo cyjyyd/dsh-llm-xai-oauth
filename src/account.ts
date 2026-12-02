@@ -12,9 +12,12 @@ import { openBrowser } from './browser.js'
 import { applyDshDefaultModel } from './dsh-defaults.js'
 import {
   defaultOAuthConfig,
+  discardRejectedTokens,
   getAccessToken,
   grokClientHeaders,
   loadStoredTokens,
+  refreshAccessTokenAfterUnauthorized,
+  refreshGrantRejected,
   pollDeviceAuth,
   proxyDispatcher,
   startDeviceAuth,
@@ -42,11 +45,17 @@ export interface PublicAccountStatus {
   usageFetchedAt?: number
   /** Set when credits could not be read but the account is otherwise signed in. */
   usageUnavailable?: boolean
+  /** The saved grant was rejected, so the page must start a new authorization. */
+  reauthorizationRequired?: boolean
 }
 
 export interface AccountReader {
   loadTokens(config: OAuthConfig): Promise<StoredTokens | null>
+  /** Drop a refresh grant the authorization server permanently rejected. */
+  discardRejected?: (config: OAuthConfig) => Promise<void>
   accessToken(config: OAuthConfig): Promise<string>
+  /** Force one refresh after the provider rejected the current access token. */
+  refreshAfterUnauthorized(config: OAuthConfig): Promise<string>
   startDevice(config: OAuthConfig, signal?: AbortSignal): Promise<DeviceCode>
   pollDevice(config: OAuthConfig, device: DeviceCode, signal?: AbortSignal): Promise<StoredTokens>
   open(url: string): Promise<boolean>
@@ -58,7 +67,9 @@ export interface AccountReader {
 export function liveAccountReader(): AccountReader {
   return {
     loadTokens: config => loadStoredTokens(config),
+    discardRejected: config => discardRejectedTokens(config),
     accessToken: config => getAccessToken(config),
+    refreshAfterUnauthorized: config => refreshAccessTokenAfterUnauthorized(config),
     startDevice: (config, signal) => startDeviceAuth(config, signal),
     pollDevice: (config, device, signal) => pollDeviceAuth(config, device, signal),
     open: url => openBrowser(url),
@@ -66,6 +77,19 @@ export function liveAccountReader(): AccountReader {
     readCredits: (baseURL, token, clientVersion, clientMode, signal) =>
       readCreditSnapshot(baseURL, token, clientVersion, clientMode, signal),
   }
+}
+
+async function readBody(response: { text(): Promise<string> }): Promise<string> {
+  try {
+    return await response.text()
+  } catch {
+    return ''
+  }
+}
+
+function rejectedGrantResponse(status: number, body: string): boolean {
+  return (status === 400 || status === 401 || status === 403)
+    && refreshGrantRejected(`HTTP ${status} ${body}`)
 }
 
 async function readJson(response: { ok: boolean; status: number; json(): Promise<unknown> }): Promise<unknown> {
@@ -104,7 +128,11 @@ export async function readCreditSnapshot(
   if (billing.status === 401 || billing.status === 403) {
     throw new CreditUnauthorized()
   }
-  if (!billing.ok) return null
+  if (!billing.ok) {
+    const body = await readBody(billing)
+    if (rejectedGrantResponse(billing.status, body)) throw new CreditUnauthorized(body)
+    return null
+  }
   const billingBody = await readJson(billing)
   let userBody: unknown = null
   try {
@@ -118,8 +146,8 @@ export async function readCreditSnapshot(
 }
 
 export class CreditUnauthorized extends Error {
-  constructor() {
-    super('xAI billing refused the access token')
+  constructor(detail = '') {
+    super(detail === '' ? 'xAI billing refused the access token' : detail)
     this.name = 'CreditUnauthorized'
   }
 }
@@ -144,6 +172,7 @@ export class AccountSession {
   private usageAt = 0
   private usageFailure = false
   private signedIn = false
+  private reauthorizationRequired = false
   private plan: string | undefined
 
   constructor(
@@ -170,6 +199,10 @@ export class AccountSession {
     }
     this.stopPending()
     this.failure = undefined
+    if (this.reauthorizationRequired) {
+      await this.reader.discardRejected?.(this.config)
+      this.signedIn = false
+    }
     const device = await this.reader.startDevice(this.config)
     const controller = new AbortController()
     const pending: PendingGrant = {
@@ -195,14 +228,7 @@ export class AccountSession {
     if (!this.signedIn) return this.view()
     if (!force && this.usage !== undefined && Date.now() - this.usageAt < USAGE_FRESH_MS) return this.view()
     try {
-      const token = await this.reader.accessToken(this.config)
-      const connection = this.connection()
-      const snapshot = await this.reader.readCredits(
-        connection.baseURL,
-        token,
-        connection.clientVersion,
-        connection.clientMode,
-      )
+      const snapshot = await this.readCreditsWithRefresh()
       this.usageAt = Date.now()
       if (snapshot === null) {
         this.usageFailure = true
@@ -214,9 +240,40 @@ export class AccountSession {
     } catch (error) {
       this.usageAt = Date.now()
       this.usageFailure = true
-      if (error instanceof CreditUnauthorized) this.signedIn = false
+      // Only a grant the server permanently rejected retires the login. A
+      // network fault or a 5xx stays a temporary credit read failure.
+      // A billing 401 only means this access token was refused. Retire the
+      // login solely when the forced refresh itself was permanently rejected.
+      if (refreshGrantRejected(error)) await this.retireRejectedGrant()
     }
     return this.view()
+  }
+
+  /**
+   * Read credits, telling an expired access token apart from a dead grant.
+   *
+   * The billing endpoint answers 401/403 (and sometimes HTTP 400
+   * `invalid_grant`) for an access token that has simply aged out, so the
+   * first refusal must force one refresh and retry. The login is retired only
+   * when that refresh is itself rejected, which is the state a token left by
+   * an older version reaches and cannot recover from.
+   */
+  private async readCreditsWithRefresh(): Promise<CreditSnapshot | null> {
+    const connection = this.connection()
+    const read = async (token: string): Promise<CreditSnapshot | null> => await this.reader.readCredits(
+      connection.baseURL,
+      token,
+      connection.clientVersion,
+      connection.clientMode,
+    )
+    const token = await this.reader.accessToken(this.config)
+    try {
+      return await read(token)
+    } catch (error) {
+      if (!(error instanceof CreditUnauthorized)) throw error
+    }
+    const refreshed = await this.reader.refreshAfterUnauthorized(this.config)
+    return await read(refreshed)
   }
 
   dispose(): void {
@@ -230,6 +287,7 @@ export class AccountSession {
       this.pending = undefined
       this.failure = undefined
       this.signedIn = true
+      this.reauthorizationRequired = false
       this.usage = undefined
       this.usageFailure = false
       try {
@@ -256,9 +314,22 @@ export class AccountSession {
     try {
       const tokens = await this.reader.loadTokens(this.config)
       this.signedIn = tokens !== null
+      if (tokens === null) this.reauthorizationRequired = false
     } catch {
       this.signedIn = false
     }
+  }
+
+  /** A dead refresh grant must not keep the UI signed in or hide the login. */
+  private async retireRejectedGrant(): Promise<void> {
+    try {
+      await this.reader.discardRejected?.(this.config)
+    } catch {
+      // The file may be locked or absent; the UI still has to offer a new grant.
+    }
+    this.signedIn = false
+    this.reauthorizationRequired = true
+    this.usage = undefined
   }
 
   private view(): PublicAccountStatus {
@@ -273,6 +344,7 @@ export class AccountSession {
         ...usage.plan === null ? {} : { plan: usage.plan },
       },
       ...this.usageFailure ? { usageUnavailable: true } : {},
+      ...this.reauthorizationRequired ? { reauthorizationRequired: true } : {},
     }
     if (this.pending !== undefined) {
       return {

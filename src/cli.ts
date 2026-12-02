@@ -7,8 +7,6 @@
  * this process (or a systemd unit that runs it) to keep
  * ~/.grok-bridge/auth.json valid.
  */
-import { applyDshDefaultModel, dshSettingsPath } from './dsh-defaults.js'
-import { bootstrapXaiOAuth } from './bootstrap.js'
 import { canPromptLogin, runDeviceLogin } from './login-flow.js'
 import { runVisualDeviceLogin } from './onboarding.js'
 import {
@@ -73,6 +71,7 @@ async function printStatus(): Promise<number> {
   process.stdout.write(`source:   ${tokens.source}\n`)
   process.stdout.write(`status:   ${formatExpiry(tokens)}\n`)
   process.stdout.write(`refresh:  ${tokens.refreshToken === null ? 'missing (re-login required)' : 'present'}\n`)
+  const { dshSettingsPath } = await import('./dsh-defaults.js')
   process.stdout.write(`dsh yaml: ${dshSettingsPath()}\n`)
   return 0
 }
@@ -82,10 +81,13 @@ async function runLogin(force: boolean, visual = false): Promise<number> {
   if (force) {
     if (visual) await runVisualDeviceLogin(config)
     else await runDeviceLogin(config)
+    const { applyDshDefaultModel } = await import('./dsh-defaults.js')
     const written = await applyDshDefaultModel(undefined)
+    const { dshSettingsPath } = await import('./dsh-defaults.js')
     process.stdout.write(`dsh default model: ${written} (${dshSettingsPath()})\n`)
     return 0
   }
+  const { bootstrapXaiOAuth } = await import('./bootstrap.js')
   const result = await bootstrapXaiOAuth(config, undefined, {
     visual,
     interactive: visual || canPromptLogin(),
@@ -98,6 +100,7 @@ async function runLogin(force: boolean, visual = false): Promise<number> {
   if (!result.loggedIn) {
     process.stdout.write(`Reused SuperGrok token (${result.tokens.source}).\n`)
   }
+  const { dshSettingsPath } = await import('./dsh-defaults.js')
   process.stdout.write(`dsh default model: ${result.dsh} (${dshSettingsPath()})\n`)
   return 0
 }

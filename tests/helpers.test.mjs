@@ -3,7 +3,10 @@ import assert from 'node:assert/strict'
 import { serializeRequest, reasoningEffort } from '../lib/serialize.js'
 import { mapFinishReason, mapUsage, translate } from '../lib/translate.js'
 import { normalizeTokens } from '../lib/oauth.js'
+import { AccountSession, CreditUnauthorized } from '../lib/account.js'
 import {
+  Config,
+  plainConfig,
   resolveAdapterOptions,
   clientVersionAccepted,
   compareClientVersions,
@@ -13,7 +16,11 @@ import {
   loginCommandText,
   usageCommandText,
   publicLoginMessage,
-  AccountSession,
+  loadCanonicalTokens,
+  loadStoredTokens,
+  refreshGrantRejected,
+  rememberRejectedTokens,
+  tokenWasRejected,
 } from '../lib/index.js'
 test('reasoningEffort maps max to xhigh and rejects unknown levels', () => {
   assert.equal(reasoningEffort('high'), 'high')
@@ -119,7 +126,7 @@ import {
 } from '../lib/context-budget.js'
 import { mkdtemp, mkdir, readFile, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 
 test('catalogModelFromListing keeps grok-4.6 xhigh and grok-4.5 high-only', () => {
   const grok46 = catalogModelFromListing({
@@ -215,7 +222,7 @@ test('bootstrap reuses a local token, skips login, and writes dsh defaults', asy
   await writeFile(authFile, JSON.stringify({
     access_token: 'abc',
     refresh_token: 'ref',
-    expires_at: Date.now() + 60_000,
+    expires_at: Date.now() + 60 * 60_000,
   }))
   let loggedIn = false
   const result = await bootstrapXaiOAuth({
@@ -671,6 +678,15 @@ test('a larger live window can raise the declared window', () => {
   assert.equal(merged[0]?.contextWindow, 1_000_000)
 })
 
+test('an unconfigured volatile model field keeps the declared long context', () => {
+  // schemastery exposes an absent volatile array as {}, not undefined. The
+  // route still has to declare Grok 4.7 at 500K or the live 256K tier wins.
+  const options = resolveAdapterOptions(plainConfig(new Config({})))
+  const grok = options.models.find(model => model.id === 'grok-4.7')
+  assert.equal(grok?.contextWindow, 500_000)
+  assert.equal(options.defaultContextWindow, 500_000)
+})
+
 test('the subscription standard window does not shrink the declared long context', () => {
   // cli-chat-proxy reports grok-4.7 context_window as the 256K standard tier.
   // The route still serves the 500K long context, so the smaller listing must
@@ -986,6 +1002,197 @@ test('remaining credit is 100 minus the used percent the billing endpoint report
   assert.equal(parsed.snapshot.plan, 'SuperGrok')
   assert.equal(snapshotFromPayloads({ credits: 10 }).ok, false)
   assert.equal(snapshotFromPayloads({ config: {} }).reason, 'unrecognized')
+})
+
+test('an expired stored token is refreshed, not treated as a dead login', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'dsh-xai-refresh-'))
+  const authFile = join(home, '.grok-bridge', 'auth.json')
+  await mkdir(join(home, '.grok-bridge'), { recursive: true })
+  await writeFile(authFile, JSON.stringify({
+    access_token: 'expired-access-token',
+    refresh_token: 'live-refresh-token',
+    expires_at: Date.now() - 60_000,
+  }))
+  const config = {
+    authBase: 'https://auth.x.ai', tokenPath: '/oauth2/token', deviceCodePath: '/oauth2/device/code',
+    clientId: 'client', scope: 'openid', authFile, grokCliAuthFile: join(home, '.grok', 'auth.json'),
+    configFile: join(home, '.grok-bridge', 'config.json'),
+  }
+  const tokens = await loadStoredTokens(config)
+  assert.equal(tokenNeedsRefresh(tokens), true)
+  assert.equal(refreshGrantRejected(new Error('xAI OAuth token refresh failed (HTTP 400): invalid_grant: Invalid or unknown refresh token')), true)
+  assert.equal(refreshGrantRejected(new Error('xAI OAuth token refresh failed (HTTP 503): upstream unavailable')), false)
+  assert.equal(refreshGrantRejected(new Error('fetch failed')), false)
+})
+
+function oauthConfig(home = 'unused') {
+  return {
+    authBase: 'https://auth.x.ai', tokenPath: '/oauth2/token', deviceCodePath: '/oauth2/device/code',
+    clientId: 'client', scope: 'openid', authFile: join(home, '.grok-bridge', 'auth.json'),
+    grokCliAuthFile: join(home, '.grok', 'auth.json'), configFile: join(home, '.grok-bridge', 'config.json'),
+  }
+}
+
+function connection() {
+  return { baseURL: 'https://cli-chat-proxy.grok.com/v1', clientVersion: '1.0.98', clientMode: 'cli' }
+}
+
+test('a rejected grant stored by Grok CLI is not adopted again', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'dsh-xai-cli-rejected-'))
+  const config = oauthConfig(home)
+  await mkdir(dirname(config.grokCliAuthFile), { recursive: true })
+  await writeFile(config.grokCliAuthFile, JSON.stringify({
+    access_token: 'cli-dead-access', refresh_token: 'cli-dead-refresh', expires_at: Date.now() - 1000,
+  }))
+  const stored = await loadCanonicalTokens(config)
+  await rememberRejectedTokens(config, stored)
+  const adopted = await loadStoredTokens(config)
+  assert.equal(adopted, null)
+  assert.equal(await tokenWasRejected(config, stored), true)
+})
+
+test('remembering more grants keeps the oldest complete login rejected', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'dsh-xai-retention-'))
+  const config = oauthConfig(home)
+  const oldest = {
+    accessToken: 'oldest-access', refreshToken: 'oldest-refresh',
+    expiresAt: 1, clientId: null, source: 'grok-bridge',
+  }
+  await rememberRejectedTokens(config, oldest)
+  for (let index = 0; index < 70; index += 1) {
+    await rememberRejectedTokens(config, {
+      accessToken: `access-${index}`, refreshToken: `refresh-${index}`,
+      expiresAt: 1, clientId: null, source: 'grok-bridge',
+    })
+  }
+  assert.equal(await tokenWasRejected(config, oldest), true)
+})
+
+test('a rejected grant is never re-adopted from a local token file', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'dsh-xai-rejected-'))
+  const authDir = join(home, '.grok-bridge')
+  const authFile = join(authDir, 'auth.json')
+  await mkdir(authDir, { recursive: true })
+  await writeFile(authFile, JSON.stringify({
+    access_token: 'dead-access-token',
+    refresh_token: 'dead-refresh-token',
+    expires_at: Date.now() - 60_000,
+  }))
+  const config = {
+    authBase: 'https://auth.x.ai', tokenPath: '/oauth2/token', deviceCodePath: '/oauth2/device/code',
+    clientId: 'client', scope: 'openid', authFile, grokCliAuthFile: join(home, '.grok', 'auth.json'),
+    configFile: join(authDir, 'config.json'),
+  }
+  const stored = await loadStoredTokens(config)
+  assert.equal(stored?.accessToken, 'dead-access-token')
+  await rememberRejectedTokens(config, stored)
+  assert.equal(await tokenWasRejected(config, stored), true)
+  // The rejected file is deleted and the same grant is not handed back.
+  const again = await loadStoredTokens(config)
+  assert.notEqual(again?.accessToken, 'dead-access-token')
+  let remaining = null
+  try { remaining = await readFile(authFile, 'utf8') } catch { remaining = null }
+  assert.equal(remaining === null || !remaining.includes('dead-access-token'), true)
+  // Digests are stored, never the raw token.
+  const marker = await readFile(join(authDir, 'rejected-tokens.json'), 'utf8')
+  assert.equal(marker.includes('dead-access-token'), false)
+  assert.equal(marker.includes('dead-refresh-token'), false)
+})
+
+test('a billing 401 refreshes once and keeps the login', async () => {
+  let reads = 0
+  let refreshes = 0
+  const reader = {
+    async loadTokens() {
+      return {
+        accessToken: 'expired-access-token', refreshToken: 'live-refresh-token',
+        expiresAt: Date.now() - 1000, clientId: null, source: 'grok-bridge',
+      }
+    },
+    async discardRejected() { throw new Error('a billing refusal must not discard the login') },
+    async accessToken() { return 'expired-access-token' },
+    async refreshAfterUnauthorized() { refreshes += 1; return 'fresh-access-token' },
+    async startDevice() { throw new Error('unused') },
+    async pollDevice() { throw new Error('unused') },
+    async open() { return false },
+    async applyDefault() { return 'unchanged' },
+    async readCredits() {
+      reads += 1
+      if (reads === 1) throw new CreditUnauthorized()
+      return { remainingPercent: 80, usedPercent: 20, plan: 'SuperGrok', fetchedAt: 1 }
+    },
+  }
+  const session = new AccountSession(oauthConfig(), reader, connection, undefined)
+  const status = await session.refreshUsage(true)
+  assert.equal(reads, 2)
+  assert.equal(refreshes, 1)
+  assert.equal(status.phase, 'signed-in')
+  assert.equal(status.remainingPercent, 80)
+  assert.equal(status.reauthorizationRequired, undefined)
+})
+
+test('HTTP 400 invalid_grant retires the saved login and starts a new grant', async () => {
+  let discarded = 0
+  const reader = {
+    async loadTokens() {
+      return discarded === 0 ? {
+        accessToken: 'stale-access-token',
+        refreshToken: 'stale-refresh-token',
+        expiresAt: Date.now() + 3600_000,
+        clientId: null,
+        source: 'grok-bridge',
+      } : null
+    },
+    async discardRejected() {
+      discarded += 1
+    },
+    async accessToken() {
+      throw new Error('xAI OAuth token refresh failed (HTTP 400): invalid_grant: Invalid or unknown refresh token')
+    },
+    async refreshAfterUnauthorized() {
+      throw new Error('xAI OAuth token refresh failed (HTTP 400): invalid_grant: Invalid or unknown refresh token')
+    },
+    async startDevice() {
+      return {
+        deviceCode: 'device-secret',
+        userCode: 'WXYZ-1234',
+        verificationUri: 'https://auth.x.ai/device',
+        intervalSeconds: 5,
+        expiresInSeconds: 600,
+      }
+    },
+    async pollDevice() {
+      return {
+        accessToken: 'fresh-access-token',
+        refreshToken: 'fresh-refresh-token',
+        expiresAt: Date.now() + 3600_000,
+        clientId: null,
+        source: 'grok-bridge',
+      }
+    },
+    async open() { return true },
+    async applyDefault() { return 'grok-4.7' },
+    async readCredits() { return null },
+  }
+  const session = new AccountSession(
+    {
+      authBase: 'https://auth.x.ai', tokenPath: '/token', deviceCodePath: '/device',
+      clientId: 'client', scope: 'openid', authFile: 'unused', grokCliAuthFile: 'unused', configFile: 'unused',
+    },
+    reader,
+    () => ({ baseURL: 'https://cli-chat-proxy.grok.com/v1', clientVersion: '1.0.98', clientMode: 'cli' }),
+    undefined,
+  )
+  const rejected = await session.refreshUsage(true)
+  assert.equal(rejected.phase, 'signed-out')
+  assert.equal(rejected.reauthorizationRequired, true)
+  assert.equal(rejected.remainingPercent, undefined)
+  assert.equal(discarded, 1)
+  const waiting = await session.beginLogin(false)
+  assert.equal(waiting.phase, 'waiting')
+  assert.equal(waiting.userCode, 'WXYZ-1234')
+  assert.equal(discarded, 2)
+  session.dispose()
 })
 
 test('account status never exposes tokens and login is one in-flight grant', async () => {

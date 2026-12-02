@@ -1,6 +1,6 @@
 {
   "name": "dsh-llm-xai-oauth",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "description": "Use a SuperGrok / X Premium subscription inside DeepSeek Harness. Sign in from the Desktop or Web Models page, see remaining credit under the composer, and keep working without an xAI API key.",
   "keywords": [
     "deepseek-harness",
@@ -84,6 +84,7 @@
   },
   "scripts": {
     "build": "tsc -p tsconfig.json",
+    "watch": "tsc -p tsconfig.json --watch",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "npm run build && node --test tests/*.test.mjs",
     "login": "npm run build && node lib/login.js",

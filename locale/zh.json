@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "SuperGrok 登录",
-    "description": "在模型设置页登录 SuperGrok 或 X Premium，并在输入框下方实时显示剩余额度百分比。不需要 xAI API key。"
+    "description": "在模型设置页登录 SuperGrok 或 X Premium；当前会话使用 Grok 时，在输入框下方显示剩余额度。不需要 xAI API key。"
   }
 }

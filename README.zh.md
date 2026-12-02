@@ -88,7 +88,7 @@ Desktop 和 Web 用的是同一套页面，操作完全相同。装好并重启�
 
 ![输入框下方的 SuperGrok 剩余额度条](docs/desktop-quota.png)
 
-上图来自 Desktop 0.2.2。Web 的 **设置 → 模型** 和输入框下方是同一套组件，位置相同。
+上图来自 Desktop 0.2.2。Web 的 **设置 → 模型** 和输入框下方是同一套组件，位置相同。当前会话如果仍显示 256K，是这次进程启动前写下的记录；重启 Desktop 后，下一次请求会写成 500K。已打开的旧会话不会自己改掉。
 
 安装位置不同：
 
@@ -97,9 +97,9 @@ Desktop 和 Web 用的是同一套页面，操作完全相同。装好并重启�
 | Desktop | 打开 **插件**，添加 `dsh-llm-xai-oauth`，然后重启 Desktop。不要手改 profile 的 `package.json`。 |
 | Web | `dsh plugin --profile web add dsh-llm-xai-oauth@latest`，重启 Web 后再打开 **设置 → 模型**。 |
 
-登录成功后，token 仍只写在本机 `~/.grok-bridge/auth.json`。页面每分钟向本机 Host 拉一次状态（额度用到 80% 以后改为 30 秒，等待授权时 2 秒）。返回给页面的内容只有登录阶段、用户码、授权地址和剩余百分比，**不包含** access token 或 refresh token。会话里也可以输入 `/xai-login` 和 `/xai-usage`，这两条命令只给人用，模型调不到。
+登录成功后，token 仍只写在本机 `~/.grok-bridge/auth.json`。只有当前会话选择 `xai` 路由时，输入框下方才显示额度条，并每分钟向本机 Host 拉一次状态（额度用到 80% 以后改为 30 秒，等待授权时 2 秒）。返回给页面的内容只有登录阶段、用户码、授权地址和剩余百分比，**不包含** access token 或 refresh token。会话里也可以输入 `/xai-login` 和 `/xai-usage`，这两条命令只给人用，模型调不到。
 
-额度来自非官方接口。读不到时，设置卡片和输入框下方都显示「额度暂时无法读取」，不影响对话。没有图形界面时，命令行登录仍然可用。
+额度来自非官方接口。读不到时，设置卡片和输入框下方都显示「额度暂时无法读取」，不影响对话。没有图形界面时，命令行登录仍然可用。Desktop 和 Web 请优先用上面的卡片。`npx dsh-llm-xai-oauth login` 会自己准备依赖；不要到 profile 的 `node_modules` 里手跑这份 CLI，因为 profile 不安装宿主依赖。
 
 ### Windows：独立可视化引导页
 

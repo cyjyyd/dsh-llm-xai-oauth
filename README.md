@@ -105,9 +105,9 @@ Install it in the profile that owns the window:
 | Desktop | Open **Plugins**, add `dsh-llm-xai-oauth`, then restart Desktop. Do not hand-edit the profile `package.json`. |
 | Web | `dsh plugin --profile web add dsh-llm-xai-oauth@latest`, restart Web, then open **Settings → Models**. |
 
-The token is still written only to `~/.grok-bridge/auth.json` on this machine. The page asks the local Host for status about once a minute (every 30 seconds after 80% of the credit is used, every 2 seconds while a code is waiting). The payload is the phase, user code, verification URL, and remaining percent only — **never** the access or refresh token. `/xai-login` and `/xai-usage` do the same thing from a session. They are for a person; the model cannot call them.
+The token is still written only to `~/.grok-bridge/auth.json` on this machine. The credit bar appears under the composer only while the current session selects the `xai` route, and only then asks the local Host for status about once a minute (every 30 seconds after 80% of the credit is used, every 2 seconds while a code is waiting). The payload is the phase, user code, verification URL, and remaining percent only — **never** the access or refresh token. `/xai-login` and `/xai-usage` do the same thing from a session. They are for a person; the model cannot call them.
 
-The credit endpoint is unofficial. When it cannot be read, both the settings card and the composer say credit is temporarily unavailable, and chat keeps working. Without a GUI, the CLI login below still works.
+The credit endpoint is unofficial. When it cannot be read, both the settings card and the composer say credit is temporarily unavailable, and chat keeps working. Without a GUI, the CLI login below still works. On Desktop and Web, use the card above instead. `npx dsh-llm-xai-oauth login` installs its own dependencies; do not run this CLI by hand from the profile `node_modules`, because a profile does not install the host packages.
 
 ### Windows: standalone visual guide
 

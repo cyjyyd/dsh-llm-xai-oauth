@@ -12,13 +12,17 @@ window.__ModuleLoader__.load({
       'sign-in': 'Sign in to SuperGrok',
       'signing-in': 'Starting…',
       waiting: 'Confirm this code on the authorization page.',
+      'dock-waiting': 'Confirm the SuperGrok code in Models settings.',
       open: 'Open authorization page',
       copy: 'Copy code',
       copied: 'Copied',
       cancel: 'Cancel',
       'signed-in': 'Signed in',
+      'sign-in-again': 'Sign in again',
       remaining: '{percent}% remaining',
       'usage-unavailable': 'Credit is temporarily unavailable.',
+      'reauthorize': 'The saved sign-in expired. Sign in again to restore credit.',
+      'reauthorize-action': 'Sign in again',
       retry: 'Try again',
       'dock-label': 'SuperGrok credit remaining',
       'dock-sign-in': 'Sign in',
@@ -30,13 +34,17 @@ window.__ModuleLoader__.load({
       'sign-in': '登录 SuperGrok',
       'signing-in': '正在开始…',
       waiting: '在授权页面确认这个设备码。',
+      'dock-waiting': '请到模型设置页确认 SuperGrok 设备码。',
       open: '打开授权页面',
       copy: '复制设备码',
       copied: '已复制',
       cancel: '取消',
       'signed-in': '已登录',
+      'sign-in-again': '重新登录',
       remaining: '剩余 {percent}%',
       'usage-unavailable': '额度暂时无法读取。',
+      'reauthorize': '保存的登录已失效，重新登录后才能读取额度。',
+      'reauthorize-action': '重新登录',
       retry: '重试',
       'dock-label': 'SuperGrok 剩余额度',
       'dock-sign-in': '去登录',
@@ -53,7 +61,7 @@ window.__ModuleLoader__.load({
       return Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(1)
     }
 
-    function useAccount(pollMs) {
+    function useAccount(pollMs, active = true) {
       const [status, setStatus] = useState({ phase: 'signed-out' })
       const [busy, setBusy] = useState(false)
       const [failed, setFailed] = useState(false)
@@ -61,6 +69,7 @@ window.__ModuleLoader__.load({
       const misses = React.useRef(0)
       statusRef.current = status
       useEffect(() => {
+        if (!active) return undefined
         let stopped = false
         let timer = 0
         const noteMiss = () => {
@@ -97,7 +106,7 @@ window.__ModuleLoader__.load({
         }
         read()
         return () => { stopped = true; window.clearTimeout(timer) }
-      }, [pollMs])
+      }, [active, pollMs])
       const post = path => {
         setBusy(true)
         setFailed(false)
@@ -169,6 +178,24 @@ window.__ModuleLoader__.load({
           ? (status.usageUnavailable ? t('usage-unavailable') : '')
           : t('remaining', { percent }) + (status.plan ? ` · ${status.plan}` : '')
         children.push(h('p', { key: 'hint', style: hintStyle() }, `${t('signed-in')}${detail ? ` · ${detail}` : ''}`))
+        // Always offer a fresh grant: a saved token the account no longer
+        // honors would otherwise leave no way back in from this page.
+        children.push(
+          h('div', { key: 'actions', style: rowStyle() }, [
+            h('button', {
+              key: 'relogin', type: 'button', style: buttonStyle(false), disabled: busy,
+              onClick: () => post('/login'),
+            }, busy ? t('signing-in') : t('sign-in-again')),
+          ]),
+        )
+      } else if (status.reauthorizationRequired) {
+        children.push(
+          h('p', { key: 'hint', style: hintStyle() }, t('reauthorize')),
+          h('button', {
+            key: 'start', type: 'button', style: buttonStyle(true), disabled: busy,
+            onClick: () => post('/login'),
+          }, busy ? t('signing-in') : t('reauthorize-action')),
+        )
       } else {
         children.push(
           h('p', { key: 'hint', style: hintStyle() }, failed ? t('login-failed') : phase === 'error' && status.message ? status.message : t('signed-out')),
@@ -181,10 +208,41 @@ window.__ModuleLoader__.load({
       return h('section', { 'aria-label': t('title'), style: cardStyle() }, children)
     }
 
-    function QuotaDock({ t }) {
-      const { status } = useAccount(60000)
+    function useGrokRoute(app, sessionId) {
+      const [selected, setSelected] = useState(false)
+      useEffect(() => {
+        let directory
+        try {
+          directory = app.modelDirectories.directoryFor(sessionId)
+        } catch {
+          setSelected(false)
+          return undefined
+        }
+        const read = () => {
+          const current = directory.store.getSnapshot().current
+          setSelected(current !== null && current.provider === 'xai')
+        }
+        read()
+        return directory.store.subscribe(read)
+      }, [app, sessionId])
+      return selected
+    }
+
+    function QuotaDock({ t, app, sessionId }) {
+      const grokSelected = useGrokRoute(app, sessionId)
+      const { status, post } = useAccount(60000, grokSelected)
+      if (!grokSelected) return null
       const percent = formatPercent(status.remainingPercent)
+      if (status.phase === 'waiting') {
+        return h('span', { role: 'status', style: dockStyle() }, t('dock-waiting'))
+      }
       if (status.phase !== 'signed-in' || percent === '') {
+        if (status.reauthorizationRequired || status.phase !== 'signed-in') {
+          return h('button', {
+            type: 'button', style: { ...dockStyle(), cursor: 'pointer' },
+            onClick: () => post('/login'),
+          }, status.reauthorizationRequired ? t('reauthorize-action') : t('dock-sign-in'))
+        }
         return status.phase === 'signed-in' && status.usageUnavailable
           ? h('span', { style: dockStyle() }, t('usage-unavailable'))
           : null
@@ -243,7 +301,7 @@ window.__ModuleLoader__.load({
     }
 
     return {
-      inject: ['slots', 'locale'],
+      inject: ['slots', 'locale', 'modelDirectories'],
       apply(ctx) {
         ctx.effect(() => ctx.locale.register(NS, { en: EN, zh: ZH }), 'llm-xai-oauth: dictionaries')
         ctx.slots.inject('settings.models.footer', () => ctx.slots.register({
@@ -251,6 +309,7 @@ window.__ModuleLoader__.load({
         }, LoginCard))
         ctx.slots.inject('conversation.composer.dock', () => ctx.slots.register({
           name: 'conversation.composer.dock', id: 'llm-xai-oauth-quota', order: 30, locale: NS,
+          inject: sessionId => ({ app: ctx, sessionId }),
         }, QuotaDock))
       },
     }
