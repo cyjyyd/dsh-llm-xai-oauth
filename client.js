@@ -1,0 +1,258 @@
+window.__ModuleLoader__.load({
+  id: 'dsh-llm-xai-oauth',
+  factory(require) {
+    const React = require('react')
+    const h = React.createElement
+    const { useEffect, useState } = React
+    const NS = 'llm-xai-oauth'
+
+    const EN = {
+      title: 'SuperGrok',
+      'signed-out': 'Sign in with a SuperGrok or X Premium subscription. No xAI API key.',
+      'sign-in': 'Sign in to SuperGrok',
+      'signing-in': 'Starting…',
+      waiting: 'Confirm this code on the authorization page.',
+      open: 'Open authorization page',
+      copy: 'Copy code',
+      copied: 'Copied',
+      cancel: 'Cancel',
+      'signed-in': 'Signed in',
+      remaining: '{percent}% remaining',
+      'usage-unavailable': 'Credit is temporarily unavailable.',
+      retry: 'Try again',
+      'dock-label': 'SuperGrok credit remaining',
+      'dock-sign-in': 'Sign in',
+      'login-failed': 'Sign-in did not start. Try again.',
+    }
+    const ZH = {
+      title: 'SuperGrok',
+      'signed-out': '使用 SuperGrok 或 X Premium 订阅登录，不需要 xAI API key。',
+      'sign-in': '登录 SuperGrok',
+      'signing-in': '正在开始…',
+      waiting: '在授权页面确认这个设备码。',
+      open: '打开授权页面',
+      copy: '复制设备码',
+      copied: '已复制',
+      cancel: '取消',
+      'signed-in': '已登录',
+      remaining: '剩余 {percent}%',
+      'usage-unavailable': '额度暂时无法读取。',
+      retry: '重试',
+      'dock-label': 'SuperGrok 剩余额度',
+      'dock-sign-in': '去登录',
+      'login-failed': '登录没有开始，请重试。',
+    }
+
+    function accountUrl(path, query) {
+      return new URL(`api/llm-xai-oauth/account${path}${query || ''}`, document.baseURI).href
+    }
+
+    function formatPercent(value) {
+      if (typeof value !== 'number' || !Number.isFinite(value)) return ''
+      const rounded = Math.round(value * 10) / 10
+      return Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(1)
+    }
+
+    function useAccount(pollMs) {
+      const [status, setStatus] = useState({ phase: 'signed-out' })
+      const [busy, setBusy] = useState(false)
+      const [failed, setFailed] = useState(false)
+      const statusRef = React.useRef(status)
+      const misses = React.useRef(0)
+      statusRef.current = status
+      useEffect(() => {
+        let stopped = false
+        let timer = 0
+        const noteMiss = () => {
+          if (statusRef.current.phase !== 'waiting') return
+          misses.current += 1
+          if (misses.current < 3) return
+          const failed = { phase: 'error', message: '' }
+          statusRef.current = failed
+          setStatus(failed)
+        }
+        const schedule = () => {
+          const current = statusRef.current
+          const waiting = current.phase === 'waiting'
+          const used = typeof current.usedPercent === 'number' ? current.usedPercent : 0
+          timer = window.setTimeout(read, waiting ? 2000 : used >= 80 ? 30000 : pollMs)
+        }
+        const read = () => {
+          fetch(accountUrl('', '?refresh=1'), { headers: { accept: 'application/json' } })
+            .then(response => response.json().then(body => ({ ok: response.ok, body })).catch(() => null))
+            .then(result => {
+              if (stopped || result === null) return noteMiss()
+              const body = result.body
+              if (result.ok && body && typeof body.phase === 'string') {
+                misses.current = 0
+                statusRef.current = body
+                setStatus(body)
+                setFailed(false)
+                return
+              }
+              noteMiss()
+            })
+            .catch(() => { if (!stopped) noteMiss() })
+            .finally(() => { if (!stopped) schedule() })
+        }
+        read()
+        return () => { stopped = true; window.clearTimeout(timer) }
+      }, [pollMs])
+      const post = path => {
+        setBusy(true)
+        setFailed(false)
+        fetch(accountUrl(path), {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', accept: 'application/json' },
+          body: '{}',
+        })
+          .then(response => response.json().then(body => ({ ok: response.ok, body })))
+          .then(result => {
+            if (result.body && typeof result.body.phase === 'string') {
+              statusRef.current = result.body
+              setStatus(result.body)
+            }
+            setFailed(!result.ok)
+          })
+          .catch(() => setFailed(true))
+          .finally(() => setBusy(false))
+      }
+      return { status, busy, failed, post }
+    }
+
+    function buttonStyle(primary) {
+      return {
+        appearance: 'none',
+        border: primary ? '1px solid transparent' : '1px solid var(--dsw-alias-border-l2)',
+        background: primary ? 'var(--dsw-alias-button-primary-fill)' : 'transparent',
+        color: primary ? 'var(--dsw-alias-label-primary-foreground)' : 'var(--dsw-alias-label-primary)',
+        borderRadius: 8,
+        padding: '6px 12px',
+        font: 'inherit',
+        fontSize: 13,
+        cursor: 'pointer',
+      }
+    }
+
+    function LoginCard({ t }) {
+      const { status, busy, failed, post } = useAccount(60000)
+      const [copied, setCopied] = useState(false)
+      const phase = status.phase || 'signed-out'
+      const percent = formatPercent(status.remainingPercent)
+      const children = [h('strong', { key: 'title', style: { fontSize: 14 } }, t('title'))]
+      if (phase === 'waiting') {
+        children.push(
+          h('p', { key: 'hint', style: hintStyle() }, t('waiting')),
+          h('code', { key: 'code', style: codeStyle() }, status.userCode || ''),
+          h('div', { key: 'actions', style: rowStyle() }, [
+            h('button', {
+              key: 'open', type: 'button', style: buttonStyle(true),
+              onClick: () => { if (status.verificationUri) window.open(status.verificationUri, '_blank', 'noopener') },
+            }, t('open')),
+            h('button', {
+              key: 'copy', type: 'button', style: buttonStyle(false),
+              onClick: () => {
+                const code = status.userCode || ''
+                const done = () => { setCopied(true); window.setTimeout(() => setCopied(false), 1500) }
+                if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(code).then(done, done)
+                else done()
+              },
+            }, copied ? t('copied') : t('copy')),
+            h('button', {
+              key: 'cancel', type: 'button', style: buttonStyle(false), disabled: busy,
+              onClick: () => post('/cancel'),
+            }, t('cancel')),
+          ]),
+        )
+      } else if (phase === 'signed-in') {
+        const detail = percent === ''
+          ? (status.usageUnavailable ? t('usage-unavailable') : '')
+          : t('remaining', { percent }) + (status.plan ? ` · ${status.plan}` : '')
+        children.push(h('p', { key: 'hint', style: hintStyle() }, `${t('signed-in')}${detail ? ` · ${detail}` : ''}`))
+      } else {
+        children.push(
+          h('p', { key: 'hint', style: hintStyle() }, failed ? t('login-failed') : phase === 'error' && status.message ? status.message : t('signed-out')),
+          h('button', {
+            key: 'start', type: 'button', style: buttonStyle(true), disabled: busy,
+            onClick: () => post('/login'),
+          }, busy ? t('signing-in') : phase === 'error' || failed ? t('retry') : t('sign-in')),
+        )
+      }
+      return h('section', { 'aria-label': t('title'), style: cardStyle() }, children)
+    }
+
+    function QuotaDock({ t }) {
+      const { status } = useAccount(60000)
+      const percent = formatPercent(status.remainingPercent)
+      if (status.phase !== 'signed-in' || percent === '') {
+        return status.phase === 'signed-in' && status.usageUnavailable
+          ? h('span', { style: dockStyle() }, t('usage-unavailable'))
+          : null
+      }
+      return h('div', {
+        role: 'status',
+        'aria-label': `${t('dock-label')} ${percent}%`,
+        title: status.plan || t('dock-label'),
+        style: dockStyle(),
+      }, [
+        h('span', { key: 'track', 'aria-hidden': true, style: trackStyle() }, h('span', { style: {
+          display: 'block', height: '100%', width: `${Math.max(0, Math.min(100, status.remainingPercent))}%`,
+          background: creditColor(status.remainingPercent),
+        } })),
+        h('span', { key: 'label' }, t('remaining', { percent })),
+      ])
+    }
+
+    function cardStyle() {
+      return {
+        display: 'flex', flexDirection: 'column', alignItems: 'flex-start', gap: 8,
+        marginTop: 12, padding: 14, borderRadius: 12,
+        border: '1px solid var(--dsw-alias-border-l2)',
+        background: 'var(--dsw-alias-bg-layer-2)',
+        color: 'var(--dsw-alias-label-primary)',
+      }
+    }
+    function hintStyle() {
+      return { margin: 0, color: 'var(--dsw-alias-label-secondary)', fontSize: 13, lineHeight: 1.45 }
+    }
+    function codeStyle() {
+      return {
+        fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace',
+        fontSize: 20, letterSpacing: '0.12em', fontWeight: 650,
+      }
+    }
+    function rowStyle() {
+      return { display: 'flex', gap: 8, flexWrap: 'wrap' }
+    }
+    function dockStyle() {
+      return {
+        display: 'flex', alignItems: 'center', gap: 8, margin: '4px 2px 0',
+        color: 'var(--dsw-alias-label-secondary)', fontSize: 12, lineHeight: 1.2,
+      }
+    }
+    function creditColor(remaining) {
+      const value = Math.max(0, Math.min(100, remaining))
+      const hue = Math.round(value * 1.25)
+      return `hsl(${hue} 62% 42%)`
+    }
+    function trackStyle() {
+      return {
+        width: 168, height: 6, borderRadius: 999, overflow: 'hidden',
+        background: 'var(--dsw-alias-border-l3)',
+      }
+    }
+
+    return {
+      inject: ['slots', 'locale'],
+      apply(ctx) {
+        ctx.effect(() => ctx.locale.register(NS, { en: EN, zh: ZH }), 'llm-xai-oauth: dictionaries')
+        ctx.slots.inject('settings.models.footer', () => ctx.slots.register({
+          name: 'settings.models.footer', id: 'llm-xai-oauth-login', order: 20, locale: NS,
+        }, LoginCard))
+        ctx.slots.inject('conversation.composer.dock', () => ctx.slots.register({
+          name: 'conversation.composer.dock', id: 'llm-xai-oauth-quota', order: 30, locale: NS,
+        }, QuotaDock))
+      },
+    }
+  },
+})

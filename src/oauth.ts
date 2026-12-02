@@ -28,7 +28,17 @@ export const DEFAULT_TOKEN_PATH = '/oauth2/token'
 export const DEFAULT_DEVICE_CODE_PATH = '/oauth2/device/code'
 export const DEFAULT_UPSTREAM_BASE = 'https://cli-chat-proxy.grok.com/v1'
 export const DEFAULT_API_BASE = 'https://api.x.ai/v1'
-export const DEFAULT_CLIENT_VERSION = '1.0.0'
+/**
+ * Grok CLI version advertised as `x-grok-client-version`.
+ *
+ * cli-chat-proxy.grok.com answers HTTP 426 when this is below its floor
+ * (observed: 1.0.13, "Your Grok CLI version (1.0.0) is outdated"). The pin
+ * tracks the stable release at https://x.ai/cli/stable (1.0.98 on 2026-12-02).
+ * `GROK_CLIENT_VERSION` and the plugin's `clientVersion` config still override it.
+ */
+export const DEFAULT_CLIENT_VERSION = '1.0.98'
+/** Lowest `x-grok-client-version` known to pass the chat-proxy version gate. */
+export const MIN_CLIENT_VERSION = '1.0.13'
 export const DEFAULT_CLIENT_MODE = 'cli'
 export const REFRESH_SKEW_MS = 5 * 60 * 1000
 const DEFAULT_TOKEN_LIFETIME_SECONDS = 3600
@@ -126,6 +136,43 @@ export async function saveTokens(
   const stored = normalizeTokens(record, 'grok-bridge')
   if (stored === null) throw new Error('dsh-llm-xai-oauth: failed to persist refreshed tokens')
   return stored
+}
+
+/**
+ * Compare dotted numeric versions. A missing or non-numeric segment is 0,
+ * so "1.0" and "1.0.0" compare equal. Pre-release suffixes are ignored.
+ */
+export function compareClientVersions(left: string, right: string): number {
+  const parse = (value: string): number[] => value.split('.').map(part => {
+    const match = /^(\d+)/u.exec(part.trim())
+    return match === null ? 0 : Number(match[1])
+  })
+  const a = parse(left)
+  const b = parse(right)
+  const length = Math.max(a.length, b.length)
+  for (let index = 0; index < length; index += 1) {
+    const delta = (a[index] ?? 0) - (b[index] ?? 0)
+    if (delta !== 0) return delta < 0 ? -1 : 1
+  }
+  return 0
+}
+
+/** True when `version` is at or above the chat-proxy floor that returns HTTP 426. */
+export function clientVersionAccepted(version: string, floor = MIN_CLIENT_VERSION): boolean {
+  return compareClientVersions(version, floor) >= 0
+}
+
+/**
+ * Headers the subscription proxy uses to recognize a current Grok CLI.
+ * Both the version header and the user agent come from the same pin, so a
+ * raised floor cannot leave one of them behind.
+ */
+export function grokClientHeaders(clientVersion: string, clientMode: string): Record<string, string> {
+  return {
+    'x-grok-client-version': clientVersion,
+    'x-grok-client-mode': clientMode,
+    'user-agent': `xai-grok-workspace/${clientVersion}`,
+  }
 }
 
 export function proxyDispatcher(): ProxyAgent | undefined {

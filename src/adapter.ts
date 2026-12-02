@@ -33,7 +33,7 @@ import type { ImageDataByAttachmentId, RequestDefaults, XaiReasoningEffort } fro
 import { parseSse } from './sse.js'
 import { translate } from './translate.js'
 import type { WireError } from './types.js'
-import { proxyDispatcher } from './oauth.js'
+import { grokClientHeaders, proxyDispatcher } from './oauth.js'
 import {
   estimateRequestTokens,
   projectedPromptTokens,
@@ -108,6 +108,18 @@ function asEffort(value: unknown): XaiReasoningEffort | undefined {
     : undefined
 }
 
+function largerWindow(declared: number | undefined, listed: number | undefined): number | undefined {
+  if (declared === undefined) return listed
+  if (listed === undefined) return declared
+  return Math.max(declared, listed)
+}
+
+function smallerPositive(declared: number | undefined, listed: number | undefined): number | undefined {
+  if (declared === undefined) return listed
+  if (listed === undefined) return declared
+  return Math.min(declared, listed)
+}
+
 function numberField(value: unknown): number | undefined {
   return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : undefined
 }
@@ -172,8 +184,13 @@ export function mergeXaiCatalog(
       ...live,
       reasoningEfforts: live.reasoningEfforts ?? model.reasoningEfforts,
       defaultEffort: live.defaultEffort ?? model.defaultEffort,
-      contextWindow: live.contextWindow ?? model.contextWindow,
-      maxTokens: live.maxTokens ?? model.maxTokens,
+      // The subscription listing reports the standard 256K window. Keep the
+      // declared long-context window when it is larger, so the session meter
+      // does not fall back to that smaller advertised value.
+      contextWindow: largerWindow(model.contextWindow, live.contextWindow),
+      // A listing can advertise an output cap larger than the context window.
+      // Keep the declared cap unless the listing names a smaller positive one.
+      maxTokens: smallerPositive(model.maxTokens, live.maxTokens),
       name: live.name ?? model.name,
     })
   }
@@ -504,8 +521,7 @@ export class XaiAdapter extends LlmAdapter {
       authorization: `Bearer ${accessToken}`,
       'content-type': 'application/json',
       accept: 'text/event-stream',
-      'x-grok-client-version': connection.clientVersion,
-      'x-grok-client-mode': connection.clientMode,
+      ...grokClientHeaders(connection.clientVersion, connection.clientMode),
       ...attributionHeaders(),
       ...options.sessionId !== undefined
         ? { 'x-deepseek-harness-session-id': String(options.sessionId) }

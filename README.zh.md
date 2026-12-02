@@ -75,7 +75,33 @@ npx dsh-llm-xai-oauth login --force
 
 没有 TTY 的 headless / CI 不会提示登录。TTY 上也可以设 `DSH_XAI_OAUTH_NO_LOGIN=1` 跳过。
 
-### Windows 与桌面端：可视化首次引导
+### 桌面端与 Web：在设置页登录
+
+Desktop 和 Web 用的是同一套页面，操作完全相同。装好并重启后：
+
+1. 打开左下角 **账号菜单 → 设置 → 模型**。模型列表底部有一张独立的 **SuperGrok** 卡片，它不在「添加模型提供商」里。
+2. 未登录时点 **登录 SuperGrok**。这一步只向 xAI 申请设备码，卡片上显示用户码和授权地址，**不会自动打开浏览器**。
+3. 再点 **打开授权页面**，在 xAI 页面确认 SuperGrok / X Premium。确认后卡片变成「已登录 · 剩余 xx%」。
+4. 回到任意会话。输入框下方、上下文占用旁边会出现 **SuperGrok 剩余额度**。绿色表示剩余充足，大约用掉一半时变黄，接近用尽时变红。
+
+![模型设置页底部的 SuperGrok 登录卡片](docs/desktop-models.png)
+
+![输入框下方的 SuperGrok 剩余额度条](docs/desktop-quota.png)
+
+上图来自 Desktop 0.2.2。Web 的 **设置 → 模型** 和输入框下方是同一套组件，位置相同。
+
+安装位置不同：
+
+| 界面 | 怎么安装 |
+| --- | --- |
+| Desktop | 打开 **插件**，添加 `dsh-llm-xai-oauth`，然后重启 Desktop。不要手改 profile 的 `package.json`。 |
+| Web | `dsh plugin --profile web add dsh-llm-xai-oauth@latest`，重启 Web 后再打开 **设置 → 模型**。 |
+
+登录成功后，token 仍只写在本机 `~/.grok-bridge/auth.json`。页面每分钟向本机 Host 拉一次状态（额度用到 80% 以后改为 30 秒，等待授权时 2 秒）。返回给页面的内容只有登录阶段、用户码、授权地址和剩余百分比，**不包含** access token 或 refresh token。会话里也可以输入 `/xai-login` 和 `/xai-usage`，这两条命令只给人用，模型调不到。
+
+额度来自非官方接口。读不到时，设置卡片和输入框下方都显示「额度暂时无法读取」，不影响对话。没有图形界面时，命令行登录仍然可用。
+
+### Windows：独立可视化引导页
 
 Windows 桌面端不带控制台，只在终端里打印设备码等于没人看得到。所以在 `win32` 上插件改为在本地起一个页面、用默认浏览器打开，在同一页里完成设备码授权：
 
@@ -164,7 +190,7 @@ agent-default-model:
 
 | 模型 | 上下文 | 输出上限 | 思考强度 |
 | --- | --- | --- | --- |
-| `grok-4.7` | 500K | 64K | off / low / medium / high / xhigh |
+| `grok-4.7` | 500K（订阅列表的标准档是 256K，插件保留更大的长上下文） | 64K | off / low / medium / high / xhigh |
 | `grok-4.5` | 500K | 64K | off / low / medium / high |
 | `grok-4.3` | 1M | 30K | off / low / medium / high |
 
@@ -199,7 +225,9 @@ journalctl --user -u dsh-llm-xai-oauth.service -n 50
 
 - 不是 xAI API Key 提供商。计量接口 `api.x.ai` 仍走通用 catalog。
 - 不是 Codex / Claude / Copilot 聚合器。
-- 不是 Web「一键登录」设置页，也没有 OAuth 回调端口。设备码授权本身可以再复用本机已有 token；Windows 上的可视化引导只是把同一个设备码放进浏览器页面，方便没有控制台的桌面端。
+- 不是 OAuth 回调端口。Desktop / Web 的登录卡片和命令行用的都是设备码；本机已有 token 会直接复用。Windows 上若界面还没打开，启动时仍可能弹出独立引导页。
+- 剩余额度来自非官方的 `GET /v1/billing?format=credits`。字段 `creditUsagePercent` 是**已用**百分比，界面显示的是 `100 - 已用`。xAI 改掉这个接口后，额度会显示为暂不可用，登录和对话不受影响。
+- 对话请求带 `x-grok-client-version`，默认对齐 [Grok CLI 稳定版](https://x.ai/cli/stable)（当前 `1.0.98`）。低于服务端下限（曾观察到 `1.0.13`）会收到 HTTP 426。可用 `GROK_CLIENT_VERSION` 或插件配置 `clientVersion` 覆盖。
 - 不会 `registerConfigurableProviders('xai')`，因为 `llm-pi-ai` 已经占用了这个目录名。本包只拥有**实际调用路由**。
 
 ## License

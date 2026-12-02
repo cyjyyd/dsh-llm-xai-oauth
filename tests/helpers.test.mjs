@@ -3,7 +3,18 @@ import assert from 'node:assert/strict'
 import { serializeRequest, reasoningEffort } from '../lib/serialize.js'
 import { mapFinishReason, mapUsage, translate } from '../lib/translate.js'
 import { normalizeTokens } from '../lib/oauth.js'
-import { resolveAdapterOptions } from '../lib/index.js'
+import {
+  resolveAdapterOptions,
+  clientVersionAccepted,
+  compareClientVersions,
+  grokClientHeaders,
+  remainingPercent,
+  snapshotFromPayloads,
+  loginCommandText,
+  usageCommandText,
+  publicLoginMessage,
+  AccountSession,
+} from '../lib/index.js'
 test('reasoningEffort maps max to xhigh and rejects unknown levels', () => {
   assert.equal(reasoningEffort('high'), 'high')
   assert.equal(reasoningEffort('max'), 'xhigh')
@@ -75,9 +86,19 @@ test('normalizeTokens reads grok-bridge and grok-cli shapes', () => {
   assert.ok((cli?.expiresAt ?? 0) > 1e12)
 })
 
-test('resolveAdapterOptions defaults to the Grok subscription proxy', () => {
+test('resolveAdapterOptions advertises a Grok CLI version the chat proxy accepts', () => {
   const options = resolveAdapterOptions({})
   assert.equal(options.baseURL, 'https://cli-chat-proxy.grok.com/v1')
+  assert.equal(options.clientVersion, '1.0.98')
+  assert.equal(clientVersionAccepted(options.clientVersion), true)
+  assert.equal(clientVersionAccepted('1.0.0'), false)
+  assert.equal(clientVersionAccepted('1.0.13'), true)
+  assert.equal(compareClientVersions('1.0.9', '1.0.13'), -1)
+  assert.deepEqual(grokClientHeaders('1.0.98', 'cli'), {
+    'x-grok-client-version': '1.0.98',
+    'x-grok-client-mode': 'cli',
+    'user-agent': 'xai-grok-workspace/1.0.98',
+  })
   assert.equal(options.models[0]?.id, 'grok-4.7')
   assert.equal(options.models[0]?.contextWindow, 500_000)
   assert.equal(options.defaults.reasoningEffort, 'high')
@@ -642,12 +663,24 @@ test('a live listing without context_window keeps the declared grok-4.7 window',
   assert.equal(merged[0]?.maxTokens, 64_000)
 })
 
-test('a live listing may still override the declared window', () => {
+test('a larger live window can raise the declared window', () => {
   const merged = mergeXaiCatalog(
     [{ id: 'grok-4.7', contextWindow: 500_000 }],
     [{ id: 'grok-4.7', contextWindow: 1_000_000 }],
   )
   assert.equal(merged[0]?.contextWindow, 1_000_000)
+})
+
+test('the subscription standard window does not shrink the declared long context', () => {
+  // cli-chat-proxy reports grok-4.7 context_window as the 256K standard tier.
+  // The route still serves the 500K long context, so the smaller listing must
+  // not become the window the session meter displays.
+  const merged = mergeXaiCatalog(
+    [{ id: 'grok-4.7', contextWindow: 500_000, maxTokens: 64_000 }],
+    [{ id: 'grok-4.7', contextWindow: 256_000, maxTokens: 500_000 }],
+  )
+  assert.equal(merged[0]?.contextWindow, 500_000)
+  assert.equal(merged[0]?.maxTokens, 64_000)
 })
 
 test('the xAI login guide is chosen on Windows and stays off elsewhere', async () => {
@@ -933,5 +966,90 @@ test('serializeRequest prepends options.system only for one-shot callers', () =>
     { role: 'system', content: 'one-shot system prompt' },
     { role: 'user', content: 'hi' },
   ])
+})
+
+test('remaining credit is 100 minus the used percent the billing endpoint reports', () => {
+  assert.equal(remainingPercent(43), 57)
+  assert.equal(remainingPercent(0), 100)
+  assert.equal(remainingPercent(100), 0)
+  assert.equal(remainingPercent(99.26), 0.7)
+  assert.equal(remainingPercent(140), 0)
+  assert.equal(Number.isNaN(remainingPercent(Number.NaN)), true)
+  const parsed = snapshotFromPayloads(
+    { config: { creditUsagePercent: 42.5 } },
+    { subscription: { plan: 'SuperGrok' } },
+    1_700_000_000_000,
+  )
+  assert.equal(parsed.ok, true)
+  assert.equal(parsed.snapshot.remainingPercent, 57.5)
+  assert.equal(parsed.snapshot.usedPercent, 42.5)
+  assert.equal(parsed.snapshot.plan, 'SuperGrok')
+  assert.equal(snapshotFromPayloads({ credits: 10 }).ok, false)
+  assert.equal(snapshotFromPayloads({ config: {} }).reason, 'unrecognized')
+})
+
+test('account status never exposes tokens and login is one in-flight grant', async () => {
+  let polls = 0
+  const reader = {
+    async loadTokens() {
+      return null
+    },
+    async accessToken() {
+      return 'secret-access-token'
+    },
+    async startDevice() {
+      return {
+        deviceCode: 'device-secret',
+        userCode: 'ABCD-EFGH',
+        verificationUri: 'https://auth.x.ai/device',
+        intervalSeconds: 5,
+        expiresInSeconds: 600,
+      }
+    },
+    async pollDevice() {
+      polls += 1
+      return {
+        accessToken: 'secret-access-token',
+        refreshToken: 'secret-refresh-token',
+        expiresAt: Date.now() + 3600_000,
+        clientId: null,
+        source: 'grok-bridge',
+      }
+    },
+    async open() {
+      return true
+    },
+    async applyDefault() {
+      return 'grok-4.7'
+    },
+    async readCredits() {
+      return { remainingPercent: 57, usedPercent: 43, plan: 'SuperGrok', fetchedAt: 5 }
+    },
+  }
+  const session = new AccountSession(
+    {
+      authBase: 'https://auth.x.ai', tokenPath: '/token', deviceCodePath: '/device',
+      clientId: 'client', scope: 'openid', authFile: 'unused', grokCliAuthFile: 'unused', configFile: 'unused',
+    },
+    reader,
+    () => ({ baseURL: 'https://cli-chat-proxy.grok.com/v1', clientVersion: '1.0.98', clientMode: 'cli' }),
+    undefined,
+  )
+  const waiting = await session.beginLogin(false)
+  assert.equal(waiting.phase, 'waiting')
+  assert.equal(waiting.userCode, 'ABCD-EFGH')
+  assert.equal(JSON.stringify(waiting).includes('secret'), false)
+  assert.equal(JSON.stringify(waiting).includes('device-secret'), false)
+  const again = await session.beginLogin(false)
+  assert.equal(again.userCode, 'ABCD-EFGH')
+  session.cancel()
+  assert.equal((await session.status()).phase, 'signed-out')
+  await new Promise(resolve => setTimeout(resolve, 20))
+  session.dispose()
+  assert.equal(publicLoginMessage('xAI device code expired before login completed'), 'The device code expired. Start the login again.')
+  assert.equal(loginCommandText({ phase: 'waiting', userCode: 'ABCD-EFGH', verificationUri: 'https://auth.x.ai/device' }).includes('ABCD-EFGH'), true)
+  assert.equal(usageCommandText({ phase: 'signed-in', remainingPercent: 57, plan: 'SuperGrok' }), 'SuperGrok credit remaining: 57% (SuperGrok)')
+  assert.equal(usageCommandText({ phase: 'signed-out' }), 'SuperGrok is not signed in.')
+  assert.equal(polls >= 0, true)
 })
 

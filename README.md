@@ -83,7 +83,33 @@ The CLI prints a URL and a user code. Authorize SuperGrok / X Premium in the bro
 
 Headless / CI hosts without a TTY skip the prompt. Set `DSH_XAI_OAUTH_NO_LOGIN=1` to skip it even on a TTY.
 
-### Windows and the desktop app: visual first-run guide
+### Desktop and Web: sign in from Settings
+
+Desktop and Web render the same page, so the steps are the same. After installing and restarting:
+
+1. Open the account menu at the lower left, then **Settings → Models**. A separate **SuperGrok** card sits at the bottom of the model list. It is not inside **Add model provider**.
+2. While signed out, choose **Sign in to SuperGrok**. This only requests a device code and shows the user code and verification address on the card. It does **not** open a browser.
+3. Choose **Open authorization page** and confirm SuperGrok / X Premium at xAI. The card then reads *Signed in · remaining xx%*.
+4. Return to any conversation. Under the composer, beside the context meter, the **SuperGrok remaining credit** bar appears. Green means plenty remains, yellow means about half is used, and red means it is nearly exhausted.
+
+![SuperGrok sign-in card at the bottom of Models settings](docs/desktop-models.png)
+
+![SuperGrok remaining-credit bar under the composer](docs/desktop-quota.png)
+
+The screenshots are from Desktop 0.2.2. Web uses the same Settings → Models page and the same composer dock.
+
+Install it in the profile that owns the window:
+
+| Surface | Install |
+| --- | --- |
+| Desktop | Open **Plugins**, add `dsh-llm-xai-oauth`, then restart Desktop. Do not hand-edit the profile `package.json`. |
+| Web | `dsh plugin --profile web add dsh-llm-xai-oauth@latest`, restart Web, then open **Settings → Models**. |
+
+The token is still written only to `~/.grok-bridge/auth.json` on this machine. The page asks the local Host for status about once a minute (every 30 seconds after 80% of the credit is used, every 2 seconds while a code is waiting). The payload is the phase, user code, verification URL, and remaining percent only — **never** the access or refresh token. `/xai-login` and `/xai-usage` do the same thing from a session. They are for a person; the model cannot call them.
+
+The credit endpoint is unofficial. When it cannot be read, both the settings card and the composer say credit is temporarily unavailable, and chat keeps working. Without a GUI, the CLI login below still works.
+
+### Windows: standalone visual guide
 
 The Windows desktop build ships no console, so a terminal-only login would print its device code where nobody can read it. On `win32` the plugin serves a local page instead, opens it in the default browser, and completes the same device-code grant there:
 
@@ -170,7 +196,7 @@ Or pass `--provider` / `--model`, or use `/model` in the TUI. At startup the plu
 
 | Model | Context | Output cap | Reasoning efforts |
 | --- | --- | --- | --- |
-| `grok-4.7` | 500K | 64K | off / low / medium / high / xhigh |
+| `grok-4.7` | 500K (the subscription listing's standard tier is 256K; the plugin keeps the larger long context) | 64K | off / low / medium / high / xhigh |
 | `grok-4.5` | 500K | 64K | off / low / medium / high |
 | `grok-4.3` | 1M | 30K | off / low / medium / high |
 
@@ -208,6 +234,7 @@ Override client / endpoints only when xAI changes them:
 | `GROK_OAUTH_SCOPE` | `openid profile email offline_access grok-cli:access api:access` |
 | `GROK_OAUTH_BASE` | `https://auth.x.ai` |
 | `GROK_UPSTREAM_BASE` | `https://cli-chat-proxy.grok.com/v1` |
+| `GROK_CLIENT_VERSION` | `1.0.98` (stable Grok CLI; below `1.0.13` the proxy returns HTTP 426) |
 | `DSH_XAI_OAUTH_NO_LOGIN` | skip the startup device-code prompt |
 | `GROK_BRIDGE_NO_BROWSER` | print the URL instead of opening a browser |
 
@@ -215,7 +242,9 @@ Override client / endpoints only when xAI changes them:
 
 - Not an xAI API-key provider. Metered `api.x.ai` stays on the generic catalog.
 - Not a Codex / Claude / Copilot aggregator.
-- Not a Web “one-click login” settings card, and no OAuth redirect port is opened. Device authorization stays the mechanism; the Windows guide merely renders that code in a browser page for hosts without a console.
+- Not an OAuth redirect. The Desktop / Web card and the CLI both use the device-code grant, and a token already on the machine is reused. On Windows a standalone guide can still open at startup when the settings page is not up yet.
+- Remaining credit comes from the unofficial `GET /v1/billing?format=credits`. `creditUsagePercent` is the percent **used**; the UI shows `100 - used`. If xAI changes that endpoint the dock says credit is unavailable; login and chat are unaffected.
+- Chat requests send `x-grok-client-version`, pinned to the [stable Grok CLI](https://x.ai/cli/stable) (`1.0.98` today). A value under the server floor (observed at `1.0.13`) gets HTTP 426. Override it with `GROK_CLIENT_VERSION` or the `clientVersion` config field.
 - Does not `registerConfigurableProviders('xai')`; `llm-pi-ai` already owns that catalog key. This package owns the **live adapter route**.
 
 ## Layout

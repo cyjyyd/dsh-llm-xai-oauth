@@ -1,7 +1,7 @@
 {
   "name": "dsh-llm-xai-oauth",
-  "version": "0.3.2",
-  "description": "Use a SuperGrok / X Premium subscription inside DeepSeek Harness. Device-code OAuth, grok-bridge token reuse, no xAI API key. Works in headless, web, and any TUI.",
+  "version": "0.4.0",
+  "description": "Use a SuperGrok / X Premium subscription inside DeepSeek Harness. Sign in from the Desktop or Web Models page, see remaining credit under the composer, and keep working without an xAI API key.",
   "keywords": [
     "deepseek-harness",
     "dsh",
@@ -38,10 +38,16 @@
       "default": "./lib/invariant.js"
     },
     "./cordis.patch.yml": "./cordis.patch.yml",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg",
     "./package.json": "./package.json"
   },
   "files": [
     "lib",
+    "client.js",
+    "locale",
+    "icon.svg",
     "cordis.patch.yml",
     "README.md",
     "README.zh.md",
@@ -65,6 +71,15 @@
         "headless",
         "web"
       ]
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-locale",
+        "@deepseek-ai/dsh-client-ui-conversation",
+        "@deepseek-ai/dsh-client-ui-settings-models"
+      ]
     }
   },
   "scripts": {
@@ -77,7 +92,7 @@
     "clean": "rm -rf lib",
     "prepare": "npm run build",
     "prepack": "npm run build",
-    "prepublishOnly": "npm run typecheck",
+    "prepublishOnly": "npm test",
     "install:dsh": "bash scripts/install.sh",
     "install:npm": "bash scripts/install-npm.sh"
   },

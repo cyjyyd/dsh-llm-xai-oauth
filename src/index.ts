@@ -25,10 +25,13 @@ import {
   mergeXaiCatalog,
 } from './adapter.js'
 import type { XaiCatalogModel, XaiConnectionOptions } from './adapter.js'
+import { createAccountSession } from './account.js'
+import type { AccountSession, PublicAccountStatus } from './account.js'
 import { bootstrapXaiOAuth } from './bootstrap.js'
 import {
   DEFAULT_CLIENT_MODE,
   DEFAULT_CLIENT_VERSION,
+  grokClientHeaders,
   DEFAULT_UPSTREAM_BASE,
   defaultOAuthConfig,
   getAccessToken,
@@ -67,6 +70,17 @@ export { renderOnboardingPage, runVisualDeviceLogin, startOnboarding } from './o
 export type { OnboardingHandle, OnboardingOptions } from './onboarding.js'
 export { searchLocalTokens } from './discover.js'
 export { applyDshDefaultModel, defaultModelSelection } from './dsh-defaults.js'
+export { AccountSession, createAccountSession, publicLoginMessage } from './account.js'
+export type { AccountPhase, AccountReader, PublicAccountStatus } from './account.js'
+export {
+  clientVersionAccepted,
+  compareClientVersions,
+  DEFAULT_CLIENT_VERSION,
+  grokClientHeaders,
+  MIN_CLIENT_VERSION,
+} from './oauth.js'
+export { remainingPercent, snapshotFromPayloads, usedPercentFromBilling } from './usage.js'
+export type { CreditReadResult, CreditSnapshot } from './usage.js'
 
 export const name = 'llm-xai-oauth'
 export const inject = ['llm']
@@ -316,8 +330,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
       headers: {
         authorization: `Bearer ${token}`,
         accept: 'application/json',
-        'x-grok-client-version': connection.clientVersion,
-        'x-grok-client-mode': connection.clientMode,
+        ...grokClientHeaders(connection.clientVersion, connection.clientMode),
       },
       signal: AbortSignal.timeout(15_000),
       ...dispatcher === undefined ? {} : { dispatcher },
@@ -356,6 +369,17 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
 
   // 0.1.7 builds a settings page per plugin unless the plugin opts out. This
   // one has no custom page, and the call is a no-op where `configure` is absent.
+  const account = createAccountSession(ctx, () => {
+    const connection = options()
+    return {
+      baseURL: connection.baseURL,
+      clientVersion: connection.clientVersion,
+      clientMode: connection.clientMode,
+    }
+  })
+  ctx.effect(() => () => { account.dispose() }, 'llm-xai-oauth: account session')
+  registerAccountSurface(ctx, account)
+
   const settingsHost = ctx as {
     inject?: (services: readonly string[], callback: (child: Context) => void) => void
   }
@@ -366,6 +390,134 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
   })
 
   await ready
+}
+
+const ACCOUNT_STATUS_PATH = '/api/llm-xai-oauth/account'
+const ACCOUNT_LOGIN_PATH = '/api/llm-xai-oauth/account/login'
+const ACCOUNT_CANCEL_PATH = '/api/llm-xai-oauth/account/cancel'
+
+/**
+ * Desktop and Web share this surface: an exact `/api` route the page fetches,
+ * plus slash commands a person can type. Login is user-only — it is not
+ * registered as an agent tool, because completing it grants account authority.
+ */
+function registerAccountSurface(ctx: Context, account: AccountSession): void {
+  const connectionHost = ctx as {
+    inject?: (services: readonly string[], callback: (child: Context) => void) => void
+  }
+  connectionHost.inject?.(['connection'], (child) => {
+    const connection = (child as {
+      connection?: {
+        fetch?: {
+          register?: (route: {
+            path: string
+            methods: readonly ('GET' | 'POST')[]
+            requestBody: 'buffered'
+            fetch: (request: Request) => Promise<Response>
+          }) => () => Promise<void>
+        }
+      }
+    }).connection
+    if (typeof connection?.fetch?.register !== 'function') return
+    const json = (status: PublicAccountStatus, code = 200): Response => new Response(JSON.stringify(status), {
+      status: code,
+      headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' },
+    })
+    child.effect(() => connection.fetch!.register!({
+      path: ACCOUNT_STATUS_PATH,
+      methods: ['GET'],
+      requestBody: 'buffered',
+      fetch: async (request) => {
+        const url = new URL(request.url, 'http://127.0.0.1')
+        return json(await account.status(url.searchParams.get('refresh') === '1'))
+      },
+    }), 'llm-xai-oauth: account status route')
+    child.effect(() => connection.fetch!.register!({
+      path: ACCOUNT_LOGIN_PATH,
+      methods: ['POST'],
+      requestBody: 'buffered',
+      fetch: async (request) => {
+        let open = false
+        try {
+          const body = await request.json?.()
+          if (body !== null && typeof body === 'object' && (body as { open?: unknown }).open === true) open = true
+        } catch {
+          open = false
+        }
+        try {
+          return json(await account.beginLogin(open))
+        } catch (error) {
+          const message = error instanceof Error ? error.message : 'Login could not start'
+          return json({ phase: 'error', message: message.replace(/https?:\/\/\S+/gu, '').slice(0, 180) }, 502)
+        }
+      },
+    }), 'llm-xai-oauth: account login route')
+    child.effect(() => connection.fetch!.register!({
+      path: ACCOUNT_CANCEL_PATH,
+      methods: ['POST'],
+      requestBody: 'buffered',
+      fetch: async () => json(account.cancel()),
+    }), 'llm-xai-oauth: account cancel route')
+  })
+
+  const commandHost = ctx as {
+    inject?: (services: readonly string[], callback: (child: Context) => void) => void
+  }
+  commandHost.inject?.(['commands'], (child) => {
+    const commands = (child as {
+      commands?: {
+        register?: (definition: {
+          name: string
+          description: string
+          handler: () => Promise<{ kind: 'success'; text: string } | { kind: 'error'; text: string }>
+        }) => () => void
+      }
+    }).commands
+    if (typeof commands?.register !== 'function') return
+    child.effect(() => commands.register!({
+      name: 'xai-login',
+      description: 'Sign in to SuperGrok / X Premium and show the device code',
+      handler: async () => {
+        try {
+          const status = await account.beginLogin(false)
+          const text = loginCommandText(status)
+          return status.phase === 'error' ? { kind: 'error', text } : { kind: 'success', text }
+        } catch (error) {
+          return { kind: 'error', text: error instanceof Error ? error.message : 'SuperGrok login did not start.' }
+        }
+      },
+    }), 'llm-xai-oauth: /xai-login')
+    child.effect(() => commands.register!({
+      name: 'xai-usage',
+      description: 'Show remaining SuperGrok / X Premium credit',
+      handler: async () => {
+        const status = await account.refreshUsage(true)
+        const text = usageCommandText(status)
+        return status.phase === 'signed-out' || status.phase === 'error'
+          ? { kind: 'error', text }
+          : { kind: 'success', text }
+      },
+    }), 'llm-xai-oauth: /xai-usage')
+  })
+}
+
+export function loginCommandText(status: PublicAccountStatus): string {
+  if (status.phase === 'waiting') {
+    return `SuperGrok login\nOpen: ${status.verificationUri ?? ''}\nCode: ${status.userCode ?? ''}`
+  }
+  if (status.phase === 'signed-in') return 'SuperGrok is already signed in.'
+  return status.message ?? 'SuperGrok login did not start.'
+}
+
+export function usageCommandText(status: PublicAccountStatus): string {
+  if (status.phase === 'signed-out' || status.phase === 'error') return 'SuperGrok is not signed in.'
+  if (status.remainingPercent === undefined) return 'SuperGrok credit is temporarily unavailable.'
+  const plan = status.plan === undefined ? '' : ` (${status.plan})`
+  return `SuperGrok credit remaining: ${formatPercent(status.remainingPercent)}%${plan}`
+}
+
+function formatPercent(value: number): string {
+  return Number.isInteger(value) ? String(value) : value.toFixed(1)
 }
 
 export default { name, inject, Config, apply }
