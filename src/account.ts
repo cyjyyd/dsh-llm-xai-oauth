@@ -23,7 +23,8 @@ import {
   startDeviceAuth,
 } from './oauth.js'
 import type { DeviceCode, OAuthConfig, StoredTokens } from './oauth.js'
-import { billingUrl, snapshotFromPayloads, userUrl } from './usage.js'
+import { billingUrl, classifyAccountIssue, snapshotFromPayloads, userUrl } from './usage.js'
+import type { AccountIssue } from './usage.js'
 import type { CreditSnapshot } from './usage.js'
 
 export type AccountPhase = 'signed-out' | 'waiting' | 'signed-in' | 'error'
@@ -47,6 +48,8 @@ export interface PublicAccountStatus {
   usageUnavailable?: boolean
   /** The saved grant was rejected, so the page must start a new authorization. */
   reauthorizationRequired?: boolean
+  /** Public classification of the latest refresh or credit read. */
+  issue?: AccountIssue
 }
 
 export interface AccountReader {
@@ -173,6 +176,7 @@ export class AccountSession {
   private usageFailure = false
   private signedIn = false
   private reauthorizationRequired = false
+  private issue: AccountIssue | undefined
   private plan: string | undefined
 
   constructor(
@@ -232,19 +236,23 @@ export class AccountSession {
       this.usageAt = Date.now()
       if (snapshot === null) {
         this.usageFailure = true
+        this.issue = 'temporary-unavailable'
       } else {
         this.usage = snapshot
         this.usageFailure = false
+        this.issue = snapshot.remainingPercent <= 0
+          ? 'quota-exhausted'
+          : this.issue === 'refresh-succeeded' ? 'refresh-succeeded' : undefined
         if (snapshot.plan !== null) this.plan = snapshot.plan
       }
     } catch (error) {
       this.usageAt = Date.now()
       this.usageFailure = true
-      // Only a grant the server permanently rejected retires the login. A
-      // network fault or a 5xx stays a temporary credit read failure.
+      const issue = classifyAccountIssue(error)
+      this.issue = issue
       // A billing 401 only means this access token was refused. Retire the
       // login solely when the forced refresh itself was permanently rejected.
-      if (refreshGrantRejected(error)) await this.retireRejectedGrant()
+      if (issue === 'refresh-rejected') await this.retireRejectedGrant()
     }
     return this.view()
   }
@@ -272,6 +280,7 @@ export class AccountSession {
     } catch (error) {
       if (!(error instanceof CreditUnauthorized)) throw error
     }
+    this.issue = 'refresh-succeeded'
     const refreshed = await this.reader.refreshAfterUnauthorized(this.config)
     return await read(refreshed)
   }
@@ -345,6 +354,7 @@ export class AccountSession {
       },
       ...this.usageFailure ? { usageUnavailable: true } : {},
       ...this.reauthorizationRequired ? { reauthorizationRequired: true } : {},
+      ...this.issue === undefined ? {} : { issue: this.issue },
     }
     if (this.pending !== undefined) {
       return {

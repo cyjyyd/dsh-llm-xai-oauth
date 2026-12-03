@@ -82,7 +82,8 @@ export {
   grokClientHeaders,
   MIN_CLIENT_VERSION,
 } from './oauth.js'
-export { remainingPercent, snapshotFromPayloads, usedPercentFromBilling } from './usage.js'
+export { classifyAccountIssue, remainingPercent, snapshotFromPayloads, usedPercentFromBilling } from './usage.js'
+export type { AccountIssue } from './usage.js'
 export type { CreditReadResult, CreditSnapshot } from './usage.js'
 
 export const name = 'llm-xai-oauth'
@@ -522,7 +523,10 @@ export function loginCommandText(status: PublicAccountStatus): string {
 export function usageCommandText(status: PublicAccountStatus): string {
   if (status.reauthorizationRequired === true) return 'The saved SuperGrok login has expired. Run /xai-login.'
   if (status.phase === 'signed-out' || status.phase === 'error') return 'SuperGrok is not signed in.'
-  if (status.remainingPercent === undefined) return 'SuperGrok credit is temporarily unavailable.'
+  if (status.issue === 'quota-exhausted') return 'SuperGrok credit is exhausted.'
+  if (status.issue === 'temporary-unavailable' || status.remainingPercent === undefined) {
+    return 'SuperGrok credit is temporarily unavailable.'
+  }
   const plan = status.plan === undefined ? '' : ` (${status.plan})`
   return `SuperGrok credit remaining: ${formatPercent(status.remainingPercent)}%${plan}`
 }

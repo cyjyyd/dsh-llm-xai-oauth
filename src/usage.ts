@@ -16,6 +16,29 @@ export interface CreditSnapshot {
   fetchedAt: number
 }
 
+/** Why the latest account operation reached the state the UI is showing. */
+export type AccountIssue =
+  | 'refresh-succeeded'
+  | 'refresh-rejected'
+  | 'temporary-unavailable'
+  | 'quota-exhausted'
+
+/**
+ * Classify one account failure without exposing provider prose.
+ *
+ * A rejected refresh is terminal. Credit exhaustion is terminal for requests
+ * but keeps the login. Everything else, including a network or 5xx failure,
+ * can be retried.
+ */
+export function classifyAccountIssue(error: unknown): Exclude<AccountIssue, 'refresh-succeeded'> {
+  const message = error instanceof Error ? error.message : String(error)
+  if (/\binvalid_grant\b|\binvalid_token\b|refresh token.*(expired|revoked|invalid)/iu.test(message)) {
+    return 'refresh-rejected'
+  }
+  if (/\bquota\b|\bcredit\b|\binsufficient\b/iu.test(message)) return 'quota-exhausted'
+  return 'temporary-unavailable'
+}
+
 export type CreditReadResult =
   | { readonly ok: true; readonly snapshot: CreditSnapshot }
   | { readonly ok: false; readonly reason: 'unavailable' | 'unauthorized' | 'unrecognized' }

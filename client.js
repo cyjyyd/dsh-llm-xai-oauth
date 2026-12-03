@@ -21,6 +21,8 @@ window.__ModuleLoader__.load({
       'sign-in-again': 'Sign in again',
       remaining: '{percent}% remaining',
       'usage-unavailable': 'Credit is temporarily unavailable.',
+      'refresh-succeeded': 'Sign-in refreshed',
+      'quota-exhausted': 'Credit is exhausted.',
       'reauthorize': 'The saved sign-in expired. Sign in again to restore credit.',
       'reauthorize-action': 'Sign in again',
       retry: 'Try again',
@@ -43,6 +45,8 @@ window.__ModuleLoader__.load({
       'sign-in-again': '重新登录',
       remaining: '剩余 {percent}%',
       'usage-unavailable': '额度暂时无法读取。',
+      'refresh-succeeded': '登录已刷新',
+      'quota-exhausted': '额度已用完。',
       'reauthorize': '保存的登录已失效，重新登录后才能读取额度。',
       'reauthorize-action': '重新登录',
       retry: '重试',
@@ -233,6 +237,9 @@ window.__ModuleLoader__.load({
       const { status, post } = useAccount(60000, grokSelected)
       if (!grokSelected) return null
       const percent = formatPercent(status.remainingPercent)
+      if (status.issue === 'quota-exhausted') {
+        return h('span', { role: 'status', style: dockStyle() }, t('quota-exhausted'))
+      }
       if (status.phase === 'waiting') {
         return h('span', { role: 'status', style: dockStyle() }, t('dock-waiting'))
       }
@@ -257,7 +264,9 @@ window.__ModuleLoader__.load({
           display: 'block', height: '100%', width: `${Math.max(0, Math.min(100, status.remainingPercent))}%`,
           background: creditColor(status.remainingPercent),
         } })),
-        h('span', { key: 'label' }, t('remaining', { percent })),
+        h('span', { key: 'label' }, status.issue === 'refresh-succeeded'
+          ? `${t('refresh-succeeded')} · ${t('remaining', { percent })}`
+          : t('remaining', { percent })),
       ])
     }
 

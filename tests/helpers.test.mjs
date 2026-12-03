@@ -11,6 +11,7 @@ import {
   clientVersionAccepted,
   compareClientVersions,
   grokClientHeaders,
+  classifyAccountIssue,
   remainingPercent,
   snapshotFromPayloads,
   loginCommandText,
@@ -1097,6 +1098,15 @@ test('a rejected grant is never re-adopted from a local token file', async () =>
   const marker = await readFile(join(authDir, 'rejected-tokens.json'), 'utf8')
   assert.equal(marker.includes('dead-access-token'), false)
   assert.equal(marker.includes('dead-refresh-token'), false)
+})
+
+test('account issues keep a temporary failure signed in and name exhaustion', () => {
+  assert.equal(classifyAccountIssue(new Error('xAI OAuth token refresh failed (HTTP 400): invalid_grant: Invalid or unknown refresh token')), 'refresh-rejected')
+  assert.equal(classifyAccountIssue(new Error('xAI OAuth token refresh failed (HTTP 503): upstream unavailable')), 'temporary-unavailable')
+  assert.equal(classifyAccountIssue(new Error('fetch failed')), 'temporary-unavailable')
+  assert.equal(classifyAccountIssue(new Error('SuperGrok credit quota exhausted')), 'quota-exhausted')
+  assert.equal(usageCommandText({ phase: 'signed-in', issue: 'quota-exhausted' }), 'SuperGrok credit is exhausted.')
+  assert.equal(usageCommandText({ phase: 'signed-in', issue: 'temporary-unavailable' }), 'SuperGrok credit is temporarily unavailable.')
 })
 
 test('a billing 401 refreshes once and keeps the login', async () => {
