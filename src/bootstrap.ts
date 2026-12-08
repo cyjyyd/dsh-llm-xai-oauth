@@ -3,10 +3,11 @@
  * fall back to the xAI device-code login on a TTY, then point dsh at Grok.
  */
 import type { Context } from '@deepseek-ai/cordis'
-import { searchLocalTokens } from './discover.js'
 import { canPromptLogin, loginDisabledByEnv, loginPrefersVisual, runDeviceLogin } from './login-flow.js'
 import { runVisualDeviceLogin } from './onboarding.js'
-import { adoptTokens, discardRejectedTokens, loadCanonicalTokens, refreshGrantRejected, refreshStoredTokens, tokenFreshness, tokenWasRejected } from './oauth.js'
+import { loadStoredTokens, refreshStoredTokens, tokenFreshness } from './oauth.js'
+import { isPermanentRefreshRejection } from './errors.js'
+import { homedir } from 'node:os'
 import type { OAuthConfig, StoredTokens } from './oauth.js'
 
 export interface BootstrapResult {
@@ -15,6 +16,8 @@ export interface BootstrapResult {
   loggedIn: boolean
   dsh: 'service' | 'file' | 'unchanged' | 'skipped'
   reason?: string
+  /** The saved grant cannot be reused; the caller must authorize again. */
+  needsAuthorization?: boolean
 }
 
 export interface BootstrapOptions {
@@ -71,49 +74,47 @@ export async function bootstrapXaiOAuth(
   options: BootstrapOptions = {},
 ): Promise<BootstrapResult> {
   const log = loggerOf(ctx)
-  // Search only the canonical files plus the caller's bounded home search, and
-  // skip any grant the server already rejected: a token left by an older
-  // version must not be adopted again after it was removed.
-  let tokens = await loadCanonicalTokens(config)
-  if (tokens !== null && await tokenWasRejected(config, tokens)) {
-    await discardRejectedTokens(config, tokens)
-    tokens = null
-  }
-  if (tokens === null) {
-    const discovered = await searchLocalTokens(config, options.home, candidate => tokenWasRejected(config, candidate))
-    if (discovered !== null && !await tokenWasRejected(config, discovered)) {
-      try {
-        tokens = await adoptTokens(config, discovered)
-        log.info(`llm-xai-oauth: adopted SuperGrok token from ${discovered.path}`)
-      } catch {
-        tokens = discovered
-        log.warn(`llm-xai-oauth: found a token at ${discovered.path} but could not copy it to ${config.authFile}`)
-      }
-    }
-  }
+  // `loadStoredTokens` retires a rejected canonical grant inside the store
+  // transaction and keeps searching, so a rejected file cannot mask a valid
+  // later candidate and the same dead grant is never adopted twice.
+  let tokens = await loadStoredTokens(config, options.home ?? homedir())
+  let verified = false
   if (tokens !== null) {
-    // A token left by an older version may be long expired. Give it the normal
-    // refresh path first: only a refresh the server rejects means the saved
-    // login is dead and the machine needs a new authorization. An unknown
-    // expiry is verified the same way, because reusing it unchecked is what
-    // hid the sign-in button behind a dead session.
-    if (tokenFreshness(tokens) === 'refresh-due' || tokenFreshness(tokens) === 'unverified') {
+    const freshness = tokenFreshness(tokens)
+    if (freshness === 'usable') {
+      verified = true
+    } else if (freshness === 'refresh-due') {
+      // An unknown expiry with a refresh token is verified by a bounded
+      // refresh; only the server's answer counts as evidence.
       try {
         tokens = await refreshStoredTokens(config)
+        verified = true
         log.info(`llm-xai-oauth: refreshed the saved SuperGrok token from ${tokens.source}`)
       } catch (error: unknown) {
-        if (refreshGrantRejected(error)) {
+        if (isPermanentRefreshRejection(error)) {
           tokens = null
           log.warn('llm-xai-oauth: the saved SuperGrok login can no longer be refreshed; starting a new sign-in')
-          tokens = null
         } else {
-          log.warn('llm-xai-oauth: could not refresh the saved SuperGrok token; keeping it for the next attempt')
+          log.warn('llm-xai-oauth: could not verify the saved SuperGrok token; keeping it for the next attempt')
           log.warn(error)
+          return {
+            tokens,
+            searched: true,
+            loggedIn: false,
+            dsh: 'skipped',
+            needsAuthorization: false,
+            reason: 'the saved SuperGrok token could not be verified; retry when the network is available',
+          }
         }
       }
+    } else {
+      // `expired-unrefreshable`, or an unknown expiry with no refresh token: a
+      // local file is not proof, so this machine needs a new authorization.
+      log.warn(`llm-xai-oauth: the saved SuperGrok token is ${freshness}; starting a new sign-in`)
+      tokens = null
     }
   }
-  if (tokens !== null && tokenFreshness(tokens) !== 'expired-unrefreshable') {
+  if (verified && tokens !== null) {
     log.info(`llm-xai-oauth: reused SuperGrok token from ${tokens.source}`)
     const dsh = await writeDshDefault(ctx, false, options.applyDefault, log)
     return { tokens, searched: true, loggedIn: false, dsh }
@@ -128,7 +129,7 @@ export async function bootstrapXaiOAuth(
       ? 'DSH_XAI_OAUTH_NO_LOGIN is set; skipped the device-code login'
       : 'no reusable SuperGrok token on this machine and no TTY for device login'
     log.warn(`llm-xai-oauth: ${reason}`)
-    return { tokens: null, searched: true, loggedIn: false, dsh: 'skipped', reason }
+    return { tokens: null, searched: true, loggedIn: false, dsh: 'skipped', reason, needsAuthorization: true }
   }
 
   log.info(visual
