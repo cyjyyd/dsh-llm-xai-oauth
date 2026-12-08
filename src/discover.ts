@@ -111,13 +111,14 @@ async function walkAuthFiles(root: string): Promise<string[]> {
 export async function searchLocalTokens(
   config?: OAuthConfig,
   home = homedir(),
+  rejected: (tokens: StoredTokens) => Promise<boolean> = async () => false,
 ): Promise<DiscoveredTokens | null> {
   const visited = new Set<string>()
   for (const path of explicitSearchPaths(home, config)) {
     if (visited.has(path)) continue
     visited.add(path)
     const tokens = await readTokensFromFile(path, sourceForPath(path, config))
-    if (tokens !== null) return tokens
+    if (tokens !== null && !await rejected(tokens)) return tokens
   }
 
   for (const root of discoveryRoots(home)) {
@@ -132,7 +133,7 @@ export async function searchLocalTokens(
       if (visited.has(path)) continue
       visited.add(path)
       const tokens = await readTokensFromFile(path, sourceForPath(path, config))
-      if (tokens !== null) return tokens
+      if (tokens !== null && !await rejected(tokens)) return tokens
     }
   }
   return null
@@ -140,5 +141,5 @@ export async function searchLocalTokens(
 
 export function expiresInSeconds(tokens: StoredTokens): number | undefined {
   if (tokens.expiresAt === null) return undefined
-  return Math.max(1, Math.ceil((tokens.expiresAt - Date.now()) / 1000))
+  return Math.ceil((tokens.expiresAt - Date.now()) / 1000)
 }

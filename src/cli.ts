@@ -68,6 +68,11 @@ async function printStatus(): Promise<number> {
     process.stderr.write('Run: dsh-llm-xai-oauth login\n')
     return 1
   }
+  const freshness = tokenFreshness(tokens)
+  if (freshness === 'expired-unrefreshable' || freshness === 'unverified') {
+    process.stderr.write(`Token is ${freshness}; run \`dsh-llm-xai-oauth login --force\`.\n`)
+    return 2
+  }
   process.stdout.write(`file:     ${config.authFile}\n`)
   process.stdout.write(`source:   ${tokens.source}\n`)
   process.stdout.write(`status:   ${formatExpiry(tokens)}\n`)
@@ -169,6 +174,8 @@ export async function runRefreshDaemon(
       const tokens = await loadStoredTokens(config)
       if (tokens === null) {
         log(missingHint())
+      } else if (tokenFreshness(tokens) === 'expired-unrefreshable' || tokenFreshness(tokens) === 'unverified') {
+        log(`token is ${tokenFreshness(tokens)}; login required`)
       } else if (tokenNeedsRefresh(tokens)) {
         const next = await refreshStoredTokens(config, { signal: options.signal })
         log(`refreshed SuperGrok token; ${formatExpiry(next)}`)

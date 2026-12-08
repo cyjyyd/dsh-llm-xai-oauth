@@ -6,7 +6,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import { searchLocalTokens } from './discover.js'
 import { canPromptLogin, loginDisabledByEnv, loginPrefersVisual, runDeviceLogin } from './login-flow.js'
 import { runVisualDeviceLogin } from './onboarding.js'
-import { adoptTokens, discardRejectedTokens, loadCanonicalTokens, refreshGrantRejected, refreshStoredTokens, tokenNeedsRefresh, tokenWasRejected } from './oauth.js'
+import { adoptTokens, discardRejectedTokens, loadCanonicalTokens, refreshGrantRejected, refreshStoredTokens, tokenFreshness, tokenWasRejected } from './oauth.js'
 import type { OAuthConfig, StoredTokens } from './oauth.js'
 
 export interface BootstrapResult {
@@ -80,7 +80,7 @@ export async function bootstrapXaiOAuth(
     tokens = null
   }
   if (tokens === null) {
-    const discovered = await searchLocalTokens(config, options.home)
+    const discovered = await searchLocalTokens(config, options.home, candidate => tokenWasRejected(config, candidate))
     if (discovered !== null && !await tokenWasRejected(config, discovered)) {
       try {
         tokens = await adoptTokens(config, discovered)
@@ -97,13 +97,13 @@ export async function bootstrapXaiOAuth(
     // login is dead and the machine needs a new authorization. An unknown
     // expiry is verified the same way, because reusing it unchecked is what
     // hid the sign-in button behind a dead session.
-    if (tokens.expiresAt === null || tokenNeedsRefresh(tokens)) {
+    if (tokenFreshness(tokens) === 'refresh-due' || tokenFreshness(tokens) === 'unverified') {
       try {
         tokens = await refreshStoredTokens(config)
         log.info(`llm-xai-oauth: refreshed the saved SuperGrok token from ${tokens.source}`)
       } catch (error: unknown) {
         if (refreshGrantRejected(error)) {
-          await discardRejectedTokens(config, tokens)
+          tokens = null
           log.warn('llm-xai-oauth: the saved SuperGrok login can no longer be refreshed; starting a new sign-in')
           tokens = null
         } else {
@@ -113,7 +113,7 @@ export async function bootstrapXaiOAuth(
       }
     }
   }
-  if (tokens !== null) {
+  if (tokens !== null && tokenFreshness(tokens) !== 'expired-unrefreshable') {
     log.info(`llm-xai-oauth: reused SuperGrok token from ${tokens.source}`)
     const dsh = await writeDshDefault(ctx, false, options.applyDefault, log)
     return { tokens, searched: true, loggedIn: false, dsh }

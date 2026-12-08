@@ -12,11 +12,12 @@
  */
 import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
-import { mkdir, open, readFile, rm, unlink, writeFile } from 'node:fs/promises'
+import { mkdir, open, readFile, rename, rm, stat, unlink, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { ProxyAgent, fetch as undiciFetch } from 'undici'
 import { expiresInSeconds, searchLocalTokens } from './discover.js'
+import { OAuthOperationError, providerCode, refreshGrantPermanentlyRejected } from './errors.js'
 import { normalizeTokens } from './tokens.js'
 import type { OAuthConfig, StoredTokens } from './tokens.js'
 export type { OAuthConfig, StoredTokens } from './tokens.js'
@@ -51,8 +52,9 @@ export interface AccessToken {
   mode: 'oauth'
 }
 
-let inflightRefresh: Promise<StoredTokens> | undefined
+const inflightByStore = new Map<string, Promise<StoredTokens>>()
 const REFRESH_LOCK_WAIT_MS = 30_000
+const ORPHAN_LOCK_MS = 2_000
 
 /** Filename (inside the auth directory) remembering grants the server rejected. */
 const REJECTED_FILENAME = 'rejected-tokens.json'
@@ -152,12 +154,11 @@ export async function adoptTokens(
   config: OAuthConfig,
   tokens: StoredTokens,
 ): Promise<StoredTokens> {
-  const expiresIn = expiresInSeconds(tokens)
   return saveTokens(config, {
     access_token: tokens.accessToken,
     ...tokens.refreshToken === null ? {} : { refresh_token: tokens.refreshToken },
-    ...expiresIn === undefined ? {} : { expires_in: expiresIn },
-  }, tokens.refreshToken)
+    expires_at: tokens.expiresAt,
+  }, tokens.refreshToken, tokens.clientId)
 }
 
 /**
@@ -166,8 +167,10 @@ export async function adoptTokens(
  * makes every later login reuse it instead of starting a device grant.
  */
 export function refreshGrantRejected(error: unknown): boolean {
-  const message = error instanceof Error ? error.message : String(error)
-  return /\binvalid_grant\b|\binvalid_token\b|refresh token.*(expired|revoked|invalid)/iu.test(message)
+  const typed = error as { stage?: unknown; providerCode?: unknown; permanent?: unknown }
+  return (typed.stage === 'refresh' && typed.permanent === true
+    && (typed.providerCode === 'invalid_grant' || typed.providerCode === 'invalid_token'))
+    || refreshGrantPermanentlyRejected(error)
 }
 
 /** Remove one stale auth file. A missing file is already the desired state. */
@@ -189,7 +192,7 @@ export async function loadStoredTokens(config: OAuthConfig): Promise<StoredToken
     await discardRejectedTokens(config, canonical)
     return null
   }
-  const discovered = await searchLocalTokens(config)
+  const discovered = await searchLocalTokens(config, undefined, candidate => tokenWasRejected(config, candidate))
   if (discovered === null) return null
   // Never re-adopt a grant the server already refused: that is what made a
   // stale token survive every delete and keep the login button unreachable.
@@ -203,22 +206,35 @@ export async function loadStoredTokens(config: OAuthConfig): Promise<StoredToken
 
 export async function saveTokens(
   config: OAuthConfig,
-  tokenResponse: { access_token: string; refresh_token?: string; expires_in?: number },
+  tokenResponse: { access_token: string; refresh_token?: string; expires_in?: number; expires_at?: number | null },
   previousRefreshToken?: string | null,
+  clientId?: string | null,
+  expectedRefreshToken?: string | null,
 ): Promise<StoredTokens> {
-  await mkdir(dirname(config.authFile), { recursive: true, mode: 0o700 })
-  const record = {
-    access_token: tokenResponse.access_token,
-    refresh_token: tokenResponse.refresh_token ?? previousRefreshToken ?? null,
-    ...tokenResponse.expires_in === undefined ? {} : {
-      expires_at: Date.now() + tokenResponse.expires_in * 1000,
-    },
-    saved_at: new Date().toISOString(),
-  }
-  await writeFile(config.authFile, `${JSON.stringify(record, null, 2)}\n`, { mode: 0o600 })
-  const stored = normalizeTokens(record, 'grok-bridge')
-  if (stored === null) throw new Error('dsh-llm-xai-oauth: failed to persist refreshed tokens')
-  return stored
+  return withStoreLock(config, undefined, async () => {
+    if (expectedRefreshToken !== undefined) {
+      const current = await loadCanonicalTokens(config)
+      const currentRefresh = current?.refreshToken ?? null
+      if (current !== null && currentRefresh !== expectedRefreshToken) return current
+    }
+    await mkdir(dirname(config.authFile), { recursive: true, mode: 0o700 })
+    const expiresAt = tokenResponse.expires_at !== undefined
+      ? tokenResponse.expires_at
+      : tokenResponse.expires_in === undefined ? undefined : Date.now() + tokenResponse.expires_in * 1000
+    const record = {
+      access_token: tokenResponse.access_token,
+      refresh_token: tokenResponse.refresh_token ?? previousRefreshToken ?? null,
+      ...expiresAt === undefined ? {} : { expires_at: expiresAt },
+      ...clientId === undefined || clientId === null ? {} : { oidc_client_id: clientId },
+      saved_at: new Date().toISOString(),
+    }
+    const temporary = `${config.authFile}.${process.pid}.tmp`
+    await writeFile(temporary, `${JSON.stringify(record, null, 2)}\n`, { mode: 0o600 })
+    await rename(temporary, config.authFile)
+    const stored = normalizeTokens(record, 'grok-bridge')
+    if (stored === null) throw new Error('dsh-llm-xai-oauth: failed to persist refreshed tokens')
+    return stored
+  })
 }
 
 /**
@@ -306,18 +322,20 @@ export async function refreshTokens(
   }, signal)
   const access = typeof response.body.access_token === 'string' ? response.body.access_token : ''
   if (!response.ok || access === '') {
-    const error = typeof response.body.error === 'string' ? response.body.error : undefined
-    const description = typeof response.body.error_description === 'string' ? response.body.error_description : undefined
-    const detail = [error, description].filter(Boolean).join(': ')
-    throw new Error(
-      `xAI OAuth token refresh failed (HTTP ${response.status})${detail === '' ? '' : `: ${detail}`}`,
-    )
+    const code = providerCode(response.body.error)
+    throw new OAuthOperationError({
+      message: 'xAI OAuth token refresh failed',
+      stage: 'refresh',
+      status: response.status,
+      ...code === undefined ? {} : { providerCode: code },
+      permanent: response.status === 400 && (code === 'invalid_grant' || code === 'invalid_token'),
+    })
   }
   return saveTokens(config, {
     access_token: access,
     refresh_token: typeof response.body.refresh_token === 'string' ? response.body.refresh_token : undefined,
     expires_in: typeof response.body.expires_in === 'number' ? response.body.expires_in : undefined,
-  }, refreshToken)
+  }, refreshToken, clientId, refreshToken)
 }
 
 export function missingTokenError(): Error {
@@ -331,10 +349,12 @@ export type TokenFreshness = 'usable' | 'refresh-due' | 'unverified' | 'expired-
 
 /** Refresh need and refresh ability are separate: an expired token without a grant cannot be reused. */
 export function tokenFreshness(tokens: StoredTokens, now = Date.now(), skewMs = REFRESH_SKEW_MS): TokenFreshness {
-  const due = tokens.expiresAt === null || tokens.expiresAt - now < skewMs
-  if (!due) return 'usable'
-  if (tokens.refreshToken === null) return tokens.expiresAt === null ? 'unverified' : 'expired-unrefreshable'
-  return 'refresh-due'
+  if (tokens.expiresAt !== null && tokens.expiresAt <= now) {
+    return tokens.refreshToken === null ? 'expired-unrefreshable' : 'refresh-due'
+  }
+  if (tokens.expiresAt !== null && tokens.expiresAt - now < skewMs && tokens.refreshToken !== null) return 'refresh-due'
+  if (tokens.expiresAt === null) return 'unverified'
+  return 'usable'
 }
 
 export function tokenNeedsRefresh(tokens: StoredTokens, now = Date.now(), skewMs = REFRESH_SKEW_MS): boolean {
@@ -345,7 +365,7 @@ function refreshLockFile(config: OAuthConfig): string {
   return join(dirname(config.authFile), 'refresh.lock')
 }
 
-async function withRefreshLock<T>(
+async function withStoreLock<T>(
   config: OAuthConfig,
   signal: AbortSignal | undefined,
   operation: () => Promise<T>,
@@ -361,6 +381,11 @@ async function withRefreshLock<T>(
     } catch (error: unknown) {
       const code = (error as NodeJS.ErrnoException).code
       if (code !== 'EEXIST') throw error
+      const info = await stat(path).catch(() => undefined)
+      if (info !== undefined && Date.now() - info.mtimeMs > ORPHAN_LOCK_MS) {
+        await unlink(path).catch(() => undefined)
+        continue
+      }
       if (Date.now() >= deadline) throw new Error('xAI OAuth refresh lock timed out')
       await new Promise(resolve => setTimeout(resolve, 100))
     }
@@ -383,26 +408,25 @@ export async function refreshStoredTokens(
     throw new Error('xAI OAuth has no refresh_token; re-run `dsh-llm-xai-oauth login --force`.')
   }
   if (options.force !== true && !tokenNeedsRefresh(tokens)) return tokens
-  if (inflightRefresh === undefined) {
-    inflightRefresh = withRefreshLock(config, options.signal, async () => {
-      const current = await loadStoredTokens(config)
-      if (current === null) throw missingTokenError()
-      if (options.force !== true && !tokenNeedsRefresh(current)) return current
-      if (current.refreshToken === null) {
-        throw new Error('xAI OAuth has no refresh_token; re-run `dsh-llm-xai-oauth login --force`.')
-      }
-      return refreshTokens(config, current.refreshToken, current.clientId, options.signal)
-    })
-      .catch(async (error: unknown) => {
-        const current = await loadStoredTokens(config).catch(() => null)
-        if (current !== null && refreshGrantRejected(error) && current.refreshToken === tokens.refreshToken) {
-          await discardRejectedTokens(config, current)
-        }
-        throw error
-      })
-      .finally(() => { inflightRefresh = undefined })
-  }
-  return inflightRefresh
+  const key = config.authFile
+  const existing = inflightByStore.get(key)
+  if (existing !== undefined) return existing
+  const attempt = tokens
+  const operation = withStoreLock(config, options.signal, async () => {
+    const current = await loadCanonicalTokens(config)
+    if (current === null) throw missingTokenError()
+    if (current.refreshToken !== attempt.refreshToken || current.accessToken !== attempt.accessToken) return current
+    if (options.force !== true && !tokenNeedsRefresh(current)) return current
+    if (current.refreshToken === null) {
+      throw new Error('xAI OAuth has no refresh_token; re-run `dsh-llm-xai-oauth login --force`.')
+    }
+    return refreshTokens(config, current.refreshToken, current.clientId, options.signal)
+  }).catch(async (error: unknown) => {
+    if (refreshGrantRejected(error)) await discardRejectedTokens(config, attempt)
+    throw error
+  }).finally(() => { inflightByStore.delete(key) })
+  inflightByStore.set(key, operation)
+  return operation
 }
 
 export async function getAccessToken(config: OAuthConfig, signal?: AbortSignal): Promise<string> {
@@ -469,12 +493,13 @@ export async function pollDeviceAuth(
       client_id: config.clientId,
       device_code: device.deviceCode,
     }, signal)
+    if (signal?.aborted) throw new Error('Login cancelled')
     if (response.ok && typeof response.body.access_token === 'string') {
       return saveTokens(config, {
         access_token: response.body.access_token,
         refresh_token: typeof response.body.refresh_token === 'string' ? response.body.refresh_token : undefined,
         expires_in: typeof response.body.expires_in === 'number' ? response.body.expires_in : undefined,
-      })
+      }, null, config.clientId)
     }
     const error = response.body.error
     if (error === 'authorization_pending') continue
