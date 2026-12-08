@@ -21,6 +21,7 @@ import {
   loadStoredTokens,
   refreshGrantRejected,
   rememberRejectedTokens,
+  tokenFreshness,
   tokenWasRejected,
 } from '../lib/index.js'
 test('reasoningEffort maps max to xhigh and rejects unknown levels', () => {
@@ -415,6 +416,12 @@ test('two processes share one refresh instead of rotating the token twice', asyn
   })
   assert.match(String(result), /"hits":1/)
   assert.match(String(result), /"same":true/)
+})
+
+test('expired or unverified tokens without a refresh grant are not usable', () => {
+  assert.equal(tokenFreshness({ accessToken: 'a', refreshToken: null, expiresAt: Date.now() - 1, clientId: null, source: 'grok-bridge' }), 'expired-unrefreshable')
+  assert.equal(tokenFreshness({ accessToken: 'a', refreshToken: null, expiresAt: null, clientId: null, source: 'grok-bridge' }), 'unverified')
+  assert.equal(tokenFreshness({ accessToken: 'a', refreshToken: 'r', expiresAt: null, clientId: null, source: 'grok-bridge' }), 'refresh-due')
 })
 
 test('tokenNeedsRefresh treats expired and skew-window tokens as due', () => {
@@ -1181,8 +1188,8 @@ test('a billing 401 refreshes once and keeps the login', async () => {
   const reader = {
     async loadTokens() {
       return {
-        accessToken: 'expired-access-token', refreshToken: 'live-refresh-token',
-        expiresAt: Date.now() - 1000, clientId: null, source: 'grok-bridge',
+        accessToken: 'rejected-access-token', refreshToken: 'live-refresh-token',
+        expiresAt: Date.now() + 3_600_000, clientId: null, source: 'grok-bridge',
       }
     },
     async discardRejected() { throw new Error('a billing refusal must not discard the login') },
