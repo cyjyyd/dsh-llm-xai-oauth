@@ -5,6 +5,7 @@
  * `config.creditUsagePercent` is the percent already used (0–100), so the
  * figure the UI shows is the remainder. The response never includes tokens.
  */
+import { isPermanentRefreshRejection } from './errors.js'
 
 export interface CreditSnapshot {
   /** Percent of the subscription credit still available, 0–100. */
@@ -44,15 +45,15 @@ export type AccountIssue =
  * A rejected refresh is terminal. Credit exhaustion is terminal for requests
  * but keeps the login. Everything else, including a network or 5xx failure,
  * can be retried.
+ *
+ * Retirement is decided by the single strict predicate in `errors.ts`, so a
+ * 5xx or 429 whose body happens to say `invalid_grant` is reported as
+ * temporary and never deletes a credential.
  */
 export function classifyAccountIssue(error: unknown): Exclude<AccountIssue, 'refresh-succeeded'> {
+  if (isPermanentRefreshRejection(error)) return 'refresh-rejected'
   if (typeof error === 'object' && error !== null) {
     const typed = error as { stage?: unknown; status?: unknown; providerCode?: unknown; permanent?: unknown; code?: unknown; name?: unknown }
-    if ((typed.name === 'OAuthOperationError' || typed.permanent === true) && typed.stage === 'refresh' && typed.providerCode === 'invalid_grant') return 'refresh-rejected'
-    if (typed.stage === 'refresh' && typed.permanent === true
-      && (typed.providerCode === 'invalid_grant' || typed.providerCode === 'invalid_token')) {
-      return 'refresh-rejected'
-    }
     if (typed.stage === 'billing' && typed.providerCode === 'quota') return 'quota-exhausted'
     const status = typeof typed.status === 'number' ? typed.status : undefined
     const code = typeof typed.code === 'string' ? typed.code : ''

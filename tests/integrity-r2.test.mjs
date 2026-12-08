@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createServer } from 'node:http'
@@ -84,8 +84,11 @@ test('F03/F07 a second billing refusal does not retire a newer grant', async () 
   }, () => ({ baseURL: 'http://127.0.0.1:9', clientVersion: 'test', clientMode: 'cli' }))
   const status = await session.refreshUsage(true)
   assert.equal(discarded, 0)
-  assert.equal(status.phase, 'signed-in')
+  // R4-A: a billing refusal after a failed refresh is not server evidence, so
+  // the session must not claim to be signed in; the grant itself is not retired.
+  assert.notEqual(status.phase, 'signed-in')
   assert.equal(status.reauthorizationRequired, undefined)
+  assert.equal(status.usageUnavailable, true)
 })
 
 test('F04 a late credit result cannot commit over a newer credential generation', async () => {
@@ -119,7 +122,7 @@ test('F04 a late credit result cannot commit over a newer credential generation'
   assert.equal(status.remainingPercent, 80)
 })
 
-test('F05 an old refresh cannot overwrite a newer device login and an orphan lock recovers', async () => {
+test('F05 an unreadable lock is reported, never stolen by age', async () => {
   let refreshes = 0
   const { server, base } = await listen((request, response) => {
     refreshes += 1
@@ -128,20 +131,21 @@ test('F05 an old refresh cannot overwrite a newer device login and an orphan loc
   })
   const home = await mkdtemp(join(tmpdir(), 'r2-f05-'))
   const config = configFor(home, base)
-  await writeFile(config.authFile, JSON.stringify({ access_token: 'old-access', refresh_token: 'old-refresh', expires_at: Date.now() - 1000, oidc_client_id: 'kept-client' }))
+  const original = JSON.stringify({
+    access_token: 'old-access', refresh_token: 'old-refresh',
+    expires_at: Date.now() - 1000, oidc_client_id: 'kept-client',
+  })
+  await writeFile(config.authFile, original)
+  // R4-C: an unreadable lock has unknown ownership. It is reported, not
+  // reclaimed after a timeout, and nothing in the store is touched.
   await writeFile(join(home, 'refresh.lock'), 'orphan', { flag: 'wx' })
-  const started = Date.now()
-  const first = refreshStoredTokens(config)
-  await new Promise(resolve => setTimeout(resolve, 250))
-  await writeFile(config.authFile, JSON.stringify({ access_token: 'device-access', refresh_token: 'device-refresh', expires_at: Date.now() + 7200000, oidc_client_id: 'kept-client' }))
-  const result = await first
-  assert.equal(Date.now() - started < 5000, true)
-  assert.equal(result.accessToken, 'device-access')
-  assert.equal(result.clientId, 'kept-client')
+  await assert.rejects(() => refreshStoredTokens(config), /unreadable/u)
   assert.equal(refreshes, 0)
+  assert.equal(await readFile(join(home, 'refresh.lock'), 'utf8'), 'orphan')
+  assert.equal(await readFile(config.authFile, 'utf8'), original)
   server.close()
+  await rm(home, { recursive: true, force: true })
 })
-
 test('F06 discovery skips a rejected canonical candidate and preserves a nondefault client id', async () => {
   const home = await mkdtemp(join(tmpdir(), 'r2-f06-'))
   const config = configFor(home, 'http://127.0.0.1:9')
