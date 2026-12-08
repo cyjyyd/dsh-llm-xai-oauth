@@ -205,7 +205,9 @@ window.__ModuleLoader__.load({
       const { status, busy, failed, post } = useAccount(60000)
       const [copied, setCopied] = useState(false)
       const phase = status.phase || 'signed-out'
-      const percent = formatPercent(status.remainingPercent)
+      // A failed read leaves the last snapshot for context, but a stale percentage
+      // must never be rendered as the current one.
+      const percent = status.usageUnavailable === true ? '' : formatPercent(status.remainingPercent)
       const children = [h('strong', { key: 'title', style: { fontSize: 14 } }, t('title'))]
       if (phase === 'waiting') {
         children.push(
@@ -313,7 +315,9 @@ window.__ModuleLoader__.load({
         }
       }, [open])
       if (!grokSelected) return null
-      const percent = formatPercent(status.remainingPercent)
+      // A failed read leaves the last snapshot for context, but a stale percentage
+      // must never be rendered as the current one.
+      const percent = status.usageUnavailable === true ? '' : formatPercent(status.remainingPercent)
       const reset = typeof status.resetsAt === 'number' ? t('reset-at', { time: formatClock(status.resetsAt) }) : ''
       // Authorization comes first: a signed-out or retired grant must surface
       // its sign-in action even when a stale percentage is still present.

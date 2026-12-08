@@ -1,6 +1,7 @@
 /**
  * Plugin-start bootstrap: search the machine for a reusable SuperGrok token,
- * fall back to the xAI device-code login on a TTY, then point dsh at Grok.
+ * verify it against the authorization server, fall back to the xAI device-code
+ * login on a TTY, then point dsh at Grok.
  */
 import type { Context } from '@deepseek-ai/cordis'
 import { canPromptLogin, loginDisabledByEnv, loginPrefersVisual, runDeviceLogin } from './login-flow.js'
@@ -18,6 +19,8 @@ export interface BootstrapResult {
   reason?: string
   /** The saved grant cannot be reused; the caller must authorize again. */
   needsAuthorization?: boolean
+  /** Server evidence exists for the returned tokens (refresh, device grant, or an injected check). */
+  verified: boolean
 }
 
 export interface BootstrapOptions {
@@ -31,6 +34,12 @@ export interface BootstrapOptions {
   visual?: boolean
   /** Override the home directory used for the bounded local token search. */
   home?: string
+  /**
+   * Server-side proof that the saved grant still works. Defaults to one bounded
+   * refresh, which is the only check available without the plugin's connection.
+   * A thrown error means "no evidence"; a permanent rejection means "new login".
+   */
+  verify?: (tokens: StoredTokens) => Promise<void>
 }
 
 function loggerOf(ctx: Context | undefined): { info: (message: string) => void; warn: (message: unknown) => void } {
@@ -81,15 +90,20 @@ export async function bootstrapXaiOAuth(
   let verified = false
   if (tokens !== null) {
     const freshness = tokenFreshness(tokens)
-    if (freshness === 'usable') {
-      verified = true
-    } else if (freshness === 'refresh-due') {
-      // An unknown expiry with a refresh token is verified by a bounded
-      // refresh; only the server's answer counts as evidence.
+    if (freshness === 'expired-unrefreshable' || freshness === 'unverified') {
+      // No usable grant and no way to ask the server: a local file is not proof.
+      log.warn(`llm-xai-oauth: the saved SuperGrok token is ${freshness}; starting a new sign-in`)
+      tokens = null
+    } else {
+      // Local freshness (`usable`) is not server evidence. One bounded check is
+      // required before this machine may reuse the grant or switch defaults.
+      const verify = options.verify ?? (async () => { await refreshStoredTokens(config, { force: true }) })
       try {
-        tokens = await refreshStoredTokens(config)
+        await verify(tokens)
         verified = true
-        log.info(`llm-xai-oauth: refreshed the saved SuperGrok token from ${tokens.source}`)
+        const refreshed = await loadStoredTokens(config)
+        if (refreshed !== null) tokens = refreshed
+        log.info(`llm-xai-oauth: verified the saved SuperGrok token from ${tokens.source}`)
       } catch (error: unknown) {
         if (isPermanentRefreshRejection(error)) {
           tokens = null
@@ -102,22 +116,18 @@ export async function bootstrapXaiOAuth(
             searched: true,
             loggedIn: false,
             dsh: 'skipped',
+            verified: false,
             needsAuthorization: false,
             reason: 'the saved SuperGrok token could not be verified; retry when the network is available',
           }
         }
       }
-    } else {
-      // `expired-unrefreshable`, or an unknown expiry with no refresh token: a
-      // local file is not proof, so this machine needs a new authorization.
-      log.warn(`llm-xai-oauth: the saved SuperGrok token is ${freshness}; starting a new sign-in`)
-      tokens = null
     }
   }
   if (verified && tokens !== null) {
     log.info(`llm-xai-oauth: reused SuperGrok token from ${tokens.source}`)
     const dsh = await writeDshDefault(ctx, false, options.applyDefault, log)
-    return { tokens, searched: true, loggedIn: false, dsh }
+    return { tokens, searched: true, loggedIn: false, dsh, verified: true }
   }
 
   const visual = loginPrefersVisual({ visual: options.visual })
@@ -129,7 +139,7 @@ export async function bootstrapXaiOAuth(
       ? 'DSH_XAI_OAUTH_NO_LOGIN is set; skipped the device-code login'
       : 'no reusable SuperGrok token on this machine and no TTY for device login'
     log.warn(`llm-xai-oauth: ${reason}`)
-    return { tokens: null, searched: true, loggedIn: false, dsh: 'skipped', reason, needsAuthorization: true }
+    return { tokens: null, searched: true, loggedIn: false, dsh: 'skipped', reason, needsAuthorization: true, verified: false }
   }
 
   log.info(visual
@@ -143,5 +153,5 @@ export async function bootstrapXaiOAuth(
   const { defaultModelSelection } = await import('./dsh-defaults.js')
   const selection = defaultModelSelection()
   log.info(`llm-xai-oauth: SuperGrok login complete; dsh default model set to ${selection.provider} / ${selection.model}`)
-  return { tokens: logged, searched: true, loggedIn: true, dsh }
+  return { tokens: logged, searched: true, loggedIn: true, dsh, verified: true }
 }

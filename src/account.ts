@@ -64,8 +64,8 @@ export interface PublicAccountStatus {
 export interface AccountReader {
   loadTokens(config: OAuthConfig): Promise<StoredTokens | null>
   accessToken(config: OAuthConfig): Promise<string>
-  /** Force one refresh after the provider rejected the current access token. */
-  refreshAfterUnauthorized(config: OAuthConfig): Promise<string>
+  /** Force one refresh after the provider rejected this exact access token. */
+  refreshAfterUnauthorized(config: OAuthConfig, rejectedAccessToken?: string): Promise<string>
   startDevice(config: OAuthConfig, signal?: AbortSignal): Promise<DeviceCode>
   pollDevice(config: OAuthConfig, device: DeviceCode, signal?: AbortSignal): Promise<StoredTokens>
   open(url: string): Promise<boolean>
@@ -78,7 +78,7 @@ export function liveAccountReader(): AccountReader {
   return {
     loadTokens: config => loadStoredTokens(config),
     accessToken: config => getAccessToken(config),
-    refreshAfterUnauthorized: config => refreshAccessTokenAfterUnauthorized(config),
+    refreshAfterUnauthorized: (config, rejectedAccessToken) => refreshAccessTokenAfterUnauthorized(config, rejectedAccessToken),
     startDevice: (config, signal) => startDeviceAuth(config, signal),
     pollDevice: (config, device, signal) => pollDeviceAuth(config, device, signal),
     open: url => openBrowser(url),
@@ -208,6 +208,10 @@ export class AccountSession {
   private usageEpoch = 0
   private signedIn = false
   private unverified = false
+  /** Access token currently in the store; a switch invalidates cached state. */
+  private currentGeneration = ''
+  /** Access token the authorization server last accepted in this session. */
+  private verifiedGeneration = ''
   private reauthorizationRequired = false
   private issue: AccountIssue | undefined
   private plan: string | undefined
@@ -222,7 +226,13 @@ export class AccountSession {
   async status(refreshUsage = false): Promise<PublicAccountStatus> {
     const tokens = await this.loadTokens()
     await this.refreshPresence(tokens)
-    if (refreshUsage && this.signedIn) await this.readUsage(false)
+    if (refreshUsage && this.signedIn) {
+      await this.readUsage(false)
+    } else if (this.currentGeneration !== '' && this.verifiedGeneration !== this.currentGeneration) {
+      // One authenticated read is the bounded check for a generation this
+      // session has not seen accepted yet. It never forces a refresh.
+      await this.readUsage(false)
+    }
     return this.view()
   }
 
@@ -273,41 +283,43 @@ export class AccountSession {
   }
 
   /**
-   * Read credits at most once per credential generation.
+   * Read credits at most once per verified credential generation.
    *
-   * The cache is keyed by the access token it was read with. A slow older read
-   * can only commit while it is still the newest request and the store still
-   * holds the exact generation that read used; a rotated refresh commits the
-   * snapshot read with the *new* token instead of discarding it. A failure never
-   * advances the freshness clock, so a stale snapshot ages visibly.
+   * `usable` is local freshness, not server evidence: a generation this session
+   * has not seen accepted is checked here by one authenticated read, which is
+   * also what proves an unexpired token has not been revoked. The cache is keyed
+   * by the access token that produced it, a slow older read can only commit
+   * while it is still the newest request and the store still holds exactly that
+   * generation, and a failure never advances the freshness clock.
    */
   private async readUsage(force: boolean): Promise<PublicAccountStatus> {
     const epoch = ++this.usageEpoch
     const stored = await this.loadTokens()
-    if (!this.signedIn || stored === null) return this.view()
+    if (stored === null) return this.view()
     const generation = stored.accessToken
-    if (!force
+    const verifying = this.verifiedGeneration !== generation
+    if (!verifying && !this.signedIn) return this.view()
+    if (!force && !verifying
       && this.usage !== undefined
       && this.usageToken === generation
       && Date.now() - this.usageAt < USAGE_FRESH_MS) {
       return this.view()
     }
-    if (this.usageToken !== '' && this.usageToken !== generation) {
+    if (this.usageToken !== generation) {
       this.usage = undefined
+      this.plan = undefined
+      this.issue = undefined
       this.usageFailure = false
     }
     let effective = generation
     try {
-      const result = await this.readCreditsWithRefresh(generation)
+      const result = await this.readCreditsWithRefresh()
       effective = result.token
       if (epoch !== this.usageEpoch) return this.view()
       const current = await this.loadTokens()
-      // Commit only while the store still holds the generation this read used
-      // (the retry's rotated token), or the one it started from. A third
-      // generation means a newer login won and this snapshot is stale.
-      if (current === null || (current.accessToken !== effective && current.accessToken !== generation)) {
-        return this.view()
-      }
+      // Commit only while the newest request still sees exactly the generation
+      // this read used; a third generation means a newer login won.
+      if (current === null || current.accessToken !== effective) return this.view()
       if (result.snapshot === null) {
         this.usageFailure = true
         this.issue = 'temporary-unavailable'
@@ -315,6 +327,11 @@ export class AccountSession {
       }
       this.usage = result.snapshot
       this.usageToken = effective
+      this.currentGeneration = effective
+      this.verifiedGeneration = effective
+      this.signedIn = true
+      this.unverified = false
+      this.reauthorizationRequired = false
       this.usageAt = Date.now()
       this.usageFailure = false
       this.issue = result.snapshot.remainingPercent <= 0
@@ -323,31 +340,50 @@ export class AccountSession {
       if (result.snapshot.plan !== null) this.plan = result.snapshot.plan
     } catch (error) {
       if (epoch !== this.usageEpoch) return this.view()
+      const latest = await this.loadTokens()
+      // The read that failed must still describe the generation in the store;
+      // an external switch means this result says nothing about the new one.
+      if (latest === null || latest.accessToken !== generation) return this.view()
       const issue = classifyAccountIssue(error)
       this.issue = issue
       this.usageFailure = true
-      // A billing refusal only means this access token was refused; the
-      // credential is retired inside the oauth transaction (never here), so the
-      // session only reflects the resulting state.
       if (issue === 'refresh-rejected') {
+        // The oauth transaction retires the credential; the session only
+        // reflects the resulting state.
         this.signedIn = false
+        this.unverified = false
         this.reauthorizationRequired = true
         this.usage = undefined
+        this.plan = undefined
+        this.usageToken = ''
+        this.verifiedGeneration = ''
+        return this.view()
+      }
+      // A resource denial, or a failed verification, is not proof the grant is
+      // dead and never deletes anything. Without server evidence this
+      // generation is not "signed in"; a generation verified earlier stays
+      // recoverable through a temporary network failure.
+      if (this.verifiedGeneration === generation) {
+        this.signedIn = true
+      } else {
+        this.signedIn = false
+        this.unverified = true
       }
     }
     return this.view()
   }
 
   /**
-   * Read credits, telling an expired access token apart from a dead grant.
+   * Read credits, telling a refused access token apart from a dead grant.
    *
    * The billing endpoint answers 401/403 (and sometimes HTTP 400
-   * `invalid_grant`) for an access token that has simply aged out, so the
-   * first refusal must force one refresh and retry. The login is retired only
-   * when that refresh is itself rejected, which is the state a token left by
-   * an older version reaches and cannot recover from.
+   * `invalid_grant`) for an access token that has simply aged out, so the first
+   * refusal forces one refresh and retry. The refused generation travels with
+   * that refresh: if another process already rotated the store, the newer token
+   * is reused instead of being rotated a second time. The login is retired only
+   * when the refresh itself is permanently rejected.
    */
-  private async readCreditsWithRefresh(generation: string): Promise<CreditRead> {
+  private async readCreditsWithRefresh(): Promise<CreditRead> {
     const connection = this.connection()
     const read = async (token: string): Promise<CreditSnapshot | null> => await this.reader.readCredits(
       connection.baseURL,
@@ -361,10 +397,10 @@ export class AccountSession {
     } catch (error) {
       if (!(error instanceof CreditUnauthorized)) throw error
     }
-    const refreshed = await this.reader.refreshAfterUnauthorized(this.config)
-    if (refreshed === generation) return { snapshot: null, token: refreshed }
+    const refreshed = await this.reader.refreshAfterUnauthorized(this.config, token)
+    if (refreshed === token) return { snapshot: null, token: refreshed }
     this.issue = 'refresh-succeeded'
-    // The retry is read with the new access token and reported with it, so the
+    // The retry is read with the new token and reported with it, so the
     // snapshot is committed against the generation that actually produced it.
     return { snapshot: await read(refreshed), token: refreshed }
   }
@@ -375,7 +411,7 @@ export class AccountSession {
 
   private async watch(device: DeviceCode, pending: PendingGrant, signal: AbortSignal): Promise<void> {
     try {
-      await this.reader.pollDevice(this.config, device, signal)
+      const granted = await this.reader.pollDevice(this.config, device, signal)
       if (signal.aborted || this.pending !== pending) return
       this.pending = undefined
       this.failure = undefined
@@ -383,6 +419,9 @@ export class AccountSession {
       this.reauthorizationRequired = false
       this.unverified = false
       this.issue = undefined
+      // A completed device grant is server evidence for its own generation.
+      this.currentGeneration = granted.accessToken
+      this.verifiedGeneration = granted.accessToken
       this.usage = undefined
       this.usageToken = ''
       this.usageFailure = false
@@ -417,56 +456,87 @@ export class AccountSession {
   /**
    * Presence is evidence, not a guess.
    *
-   * A usable token (unexpired, outside the skew, or unexpired without a refresh
-   * grant) is enough. A refresh-due grant — including an unknown expiry that has
-   * a refresh token — is verified by one bounded refresh; a failure cannot claim
-   * "signed in". An elapsed grant without a refresh token needs a new
+   * A usable token is local freshness only. It counts as signed in when this
+   * session already saw that exact generation accepted (or after the bounded
+   * authenticated read in `status`/`refreshUsage`), which is what catches an
+   * unexpired but revoked credential. A refresh-due grant — including an
+   * unknown expiry that has a refresh token — is verified by one bounded
+   * refresh. An elapsed grant without a refresh grant needs a new
    * authorization, and that state is latched until a login succeeds.
    */
   private async refreshPresence(tokens: StoredTokens | null): Promise<void> {
     if (tokens === null) {
+      this.currentGeneration = ''
+      this.verifiedGeneration = ''
       this.signedIn = false
       this.unverified = false
       this.usage = undefined
+      this.usageToken = ''
       this.plan = undefined
+      this.issue = undefined
+      this.usageFailure = false
+      // Keep `reauthorizationRequired`: a missing file does not cancel a
+      // retirement the user still has to act on.
       return
     }
+    const generation = tokens.accessToken
+    if (generation !== this.currentGeneration) {
+      // A different credential invalidates every cached fact about the old one.
+      this.currentGeneration = generation
+      this.usage = undefined
+      this.usageToken = ''
+      this.plan = undefined
+      this.issue = undefined
+      this.usageFailure = false
+    }
     const freshness = tokenFreshness(tokens)
-    this.unverified = freshness === 'unverified'
     if (freshness === 'expired-unrefreshable') {
       this.signedIn = false
+      this.unverified = false
       this.reauthorizationRequired = true
       this.usage = undefined
       this.plan = undefined
       return
     }
-    if (freshness === 'usable') {
-      this.signedIn = true
-      this.reauthorizationRequired = false
+    if (freshness === 'unverified') {
+      this.signedIn = false
+      this.unverified = true
       return
     }
-    try {
-      await this.reader.accessToken(this.config)
-      this.signedIn = true
-      this.reauthorizationRequired = false
-      this.issue = 'refresh-succeeded'
-    } catch (error) {
-      if (classifyAccountIssue(error) === 'refresh-rejected') {
-        this.signedIn = false
-        this.reauthorizationRequired = true
-        this.usage = undefined
-        this.plan = undefined
-      } else {
-        // No server evidence: report "unverified", never "signed in".
-        this.signedIn = false
-        this.unverified = true
-        this.issue = classifyAccountIssue(error)
+    if (freshness === 'refresh-due') {
+      try {
+        const token = await this.reader.accessToken(this.config)
+        // A successful refresh is server evidence for the rotated generation.
+        this.currentGeneration = token
+        this.verifiedGeneration = token
+        this.signedIn = true
+        this.unverified = false
+        this.reauthorizationRequired = false
+        this.issue = 'refresh-succeeded'
+      } catch (error) {
+        if (classifyAccountIssue(error) === 'refresh-rejected') {
+          this.signedIn = false
+          this.unverified = false
+          this.reauthorizationRequired = true
+          this.usage = undefined
+          this.plan = undefined
+          this.verifiedGeneration = ''
+        } else {
+          this.signedIn = false
+          this.unverified = true
+          this.issue = classifyAccountIssue(error)
+        }
       }
+      return
     }
+    this.signedIn = this.verifiedGeneration === generation
+    this.unverified = !this.signedIn
   }
-
   private view(): PublicAccountStatus {
-    const usage = this.usage
+    // Never render a snapshot as current when the store moved to another token.
+    const usage = this.usageToken !== '' && this.usageToken === this.currentGeneration
+      ? this.usage
+      : undefined
     const base: PublicAccountStatus = {
       phase: this.unverified ? 'unverified' : 'signed-out',
       ...this.plan === undefined ? {} : { plan: this.plan },

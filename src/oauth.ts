@@ -17,8 +17,9 @@
  * lock. Nothing here decides "stale" from age alone.
  */
 import { createHash, randomUUID } from 'node:crypto'
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { readFileSync } from 'node:fs'
-import { link, mkdir, open, readFile, rename, rm, stat, unlink, writeFile } from 'node:fs/promises'
+import { link, mkdir, readFile, rename, rm, unlink, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { ProxyAgent, fetch as undiciFetch } from 'undici'
@@ -60,21 +61,18 @@ export interface AccessToken {
 
 /** One store's single in-flight refresh, so one process never queues itself. */
 const inflightByStore = new Map<string, Promise<StoredTokens>>()
-/** Stores whose transaction this process currently holds; nesting is a bug. */
-const heldInProcess = new Set<string>()
+/**
+ * Same-process callers of one store queue behind each other. Independence is
+ * proved by async context, not by a bare key: only a call made *inside* the
+ * running transaction is true recursion.
+ */
+const insideStoreTransaction = new AsyncLocalStorage<string>()
+const localGates = new Map<string, LocalGate>()
 
 /** How long a waiter may block on the store lock before it reports a conflict. */
 const STORE_LOCK_WAIT_MS = 30_000
 /** Poll interval while another live process owns the store lock. */
 const STORE_LOCK_POLL_MS = 40
-/**
- * A lock this version never wrote (unparseable content) can only be a leftover
- * of a corrupted write, so it is reclaimed after a short grace period. A
- * parseable lock is never reclaimed by age: its owner pid is checked instead.
- */
-const STORE_LOCK_CORRUPT_GRACE_MS = 2_000
-/** Upper bound for the tiny critical section that removes a dead owner's lock. */
-const STORE_LOCK_REAPER_GRACE_MS = 5_000
 
 /** Filename (inside the auth directory) remembering grants the server rejected. */
 const REJECTED_FILENAME = 'rejected-tokens.json'
@@ -259,17 +257,6 @@ async function retireLocked(config: OAuthConfig, expected: TokenGeneration): Pro
   // but never delete that external credential.
   await discardAuthFile(config.authFile)
   return true
-}
-
-/**
- * Legacy entry point kept for callers that only have the rejected token pair.
- * It still records the digests before deleting anything.
- */
-export async function discardRejectedTokens(config: OAuthConfig, rejected?: StoredTokens): Promise<void> {
-  await withStoreLock(config, undefined, async () => {
-    if (rejected !== undefined) await rememberRejectedLocked(config, rejected)
-    await discardAuthFile(config.authFile)
-  })
 }
 
 interface TokenResponse {
@@ -580,7 +567,13 @@ async function createLockFile(lockPath: string, owner: LockOwner): Promise<boole
     const code = (error as NodeJS.ErrnoException).code
     if (code === 'EEXIST') return false
     if (code === 'EPERM' || code === 'ENOTSUP' || code === 'EOPNOTSUPP' || code === 'ENOSYS' || code === 'EXDEV') {
-      return await createLockFileExclusive(lockPath, owner)
+      // A filesystem without hard links cannot publish the owner atomically.
+      // An exclusive create would expose an empty lock whose ownership cannot
+      // be judged, so this fails safely instead of inventing an age rule.
+      throw new Error(
+        `xAI OAuth token store directory does not support the atomic lock primitive (${code}); `
+        + 'move the store to a local filesystem that supports hard links.',
+      )
     }
     throw error
   } finally {
@@ -588,70 +581,117 @@ async function createLockFile(lockPath: string, owner: LockOwner): Promise<boole
   }
 }
 
-async function createLockFileExclusive(lockPath: string, owner: LockOwner): Promise<boolean> {
-  let handle
-  try {
-    handle = await open(lockPath, 'wx', 0o600)
-  } catch (error: unknown) {
-    if ((error as NodeJS.ErrnoException).code === 'EEXIST') return false
-    throw error
+/**
+ * Serialize independent same-process callers of one store.
+ *
+ * Async context decides whether a call is true recursion: only a call made
+ * inside the running transaction sees the store's mark. Anything else queues,
+ * bounded by the same deadline and abort signal as the cross-process wait.
+ */
+class LocalGate {
+  private tail: Promise<void> = Promise.resolve()
+
+  async acquire(deadline: number, signal: AbortSignal | undefined): Promise<() => void> {
+    const previous = this.tail
+    let release = (): void => {}
+    this.tail = new Promise<void>(resolve => { release = resolve })
+    try {
+      await waitForTurn(previous, deadline, signal)
+    } catch (error: unknown) {
+      release()
+      throw error
+    }
+    return release
   }
-  try {
-    await handle.writeFile(JSON.stringify(owner))
-  } finally {
-    await handle.close()
-  }
-  return true
 }
+
+function waitForTurn(previous: Promise<void>, deadline: number, signal: AbortSignal | undefined): Promise<void> {
+  if (signal?.aborted === true) return Promise.reject(signal.reason ?? new Error('aborted'))
+  return new Promise<void>((resolve, reject) => {
+    const remaining = Math.max(0, deadline - Date.now())
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort)
+      reject(new Error(
+        'xAI OAuth token store is busy in this process; '
+        + `waited ${STORE_LOCK_WAIT_MS} ms for the previous transaction.`,
+      ))
+    }, remaining)
+    const onAbort = (): void => {
+      clearTimeout(timer)
+      reject(signal?.reason ?? new Error('aborted'))
+    }
+    signal?.addEventListener('abort', onAbort, { once: true })
+    previous.then(() => {
+      clearTimeout(timer)
+      signal?.removeEventListener('abort', onAbort)
+      resolve()
+    }, () => {
+      clearTimeout(timer)
+      signal?.removeEventListener('abort', onAbort)
+      resolve()
+    })
+  })
+}
+
+function localGateFor(key: string): LocalGate {
+  let gate = localGates.get(key)
+  if (gate === undefined) {
+    gate = new LocalGate()
+    localGates.set(key, gate)
+  }
+  return gate
+}
+
 
 /**
- * Serialize the (short) removal of a dead owner's lock. The reaper itself is a
- * directory created with `mkdir`, which is atomic; the critical section below
- * re-reads the token it proved dead, so even if two reapers ever overlapped,
- * only a lock carrying that exact token could be removed.
+ * Recover a lock whose owner is provably dead.
+ *
+ * The lock is renamed to a private trash name *before* its content is trusted,
+ * so the decision and the removal apply to exactly one file: whatever was
+ * renamed is inspected afterwards. A file carrying any other token is put back
+ * (never deleted), so a live owner is never lost. No step depends on the clock.
  */
-async function acquireReaper(reaperDir: string): Promise<boolean> {
-  for (let attempt = 0; attempt < 200; attempt += 1) {
-    try {
-      await mkdir(reaperDir, { mode: 0o700 })
-      await writeFile(join(reaperDir, 'owner'), String(process.pid), { mode: 0o600 }).catch(() => undefined)
-      return true
-    } catch (error: unknown) {
-      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
-    }
-    const info = await stat(reaperDir).catch(() => undefined)
-    if (info !== undefined && Date.now() - info.mtimeMs > STORE_LOCK_REAPER_GRACE_MS) {
-      // The critical section is two filesystem calls, so a directory older than
-      // the grace period belongs to a crashed reaper, not a live one.
-      await rm(reaperDir, { recursive: true, force: true }).catch(() => undefined)
-      continue
-    }
-    await new Promise(resolve => setTimeout(resolve, 5))
-  }
-  return false
-}
-
 async function reapDeadLock(lockPath: string, expectedToken: string): Promise<void> {
-  const reaperDir = `${lockPath}.reaper`
-  if (!await acquireReaper(reaperDir)) return
+  const trash = `${lockPath}.dead.${process.pid}.${randomUUID()}`
   try {
-    const owner = await readLockOwner(lockPath)
-    if (owner !== undefined && owner.token === expectedToken && !processAlive(owner.pid)) {
-      await unlink(lockPath).catch((error: unknown) => {
-        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
-      })
-    }
-  } finally {
-    await rm(reaperDir, { recursive: true, force: true }).catch(() => undefined)
+    await rename(lockPath, trash)
+  } catch (error: unknown) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return
+    throw error
   }
+  const moved = await readLockOwner(trash)
+  if (moved !== undefined && moved.token === expectedToken) {
+    await rm(trash, { force: true })
+    return
+  }
+  // The path was re-created between the read and the rename. Restore the file
+  // we moved without clobbering whoever owns the path now.
+  for (let attempt = 0; attempt < 50; attempt += 1) {
+    try {
+      await link(trash, lockPath)
+      await rm(trash, { force: true })
+      return
+    } catch (error: unknown) {
+      const code = (error as NodeJS.ErrnoException).code
+      if (code !== 'EEXIST') throw error
+      await new Promise(resolve => setTimeout(resolve, 20))
+    }
+  }
+  throw new Error(
+    'xAI OAuth token store lock changed during recovery and could not be restored; '
+    + `inspect ${lockPath} before retrying.`,
+  )
 }
 
 /**
  * One non-reentrant exclusive transaction over a token store.
  *
- * Waits are bounded, abortable, and never steal a live owner. A dead owner is
- * removed only after re-reading the exact lock that was proved dead, and
- * release only unlinks this caller's own lock.
+ * Independent same-process callers queue; true recursion (a call made inside
+ * the running transaction) fails fast. Across processes the owner is
+ * identified by pid and token: a live owner is never stolen, a dead owner is
+ * reaped only after its exact file is renamed and verified, and release only
+ * unlinks the caller's own lock. Every wait is bounded and abortable, and an
+ * unreadable lock is reported instead of being removed by age.
  */
 async function withStoreLock<T>(
   config: OAuthConfig,
@@ -659,47 +699,56 @@ async function withStoreLock<T>(
   operation: () => Promise<T>,
 ): Promise<T> {
   const key = config.authFile
-  if (heldInProcess.has(key)) {
+  if (insideStoreTransaction.getStore() === key) {
     throw new Error('dsh-llm-xai-oauth: internal error: nested token store transaction')
   }
   await mkdir(dirname(config.authFile), { recursive: true, mode: 0o700 })
-  const lockPath = storeLockFile(config)
-  const owner: LockOwner = { pid: process.pid, token: randomUUID(), created: Date.now() }
   const deadline = Date.now() + STORE_LOCK_WAIT_MS
-  for (;;) {
-    signal?.throwIfAborted()
-    if (await createLockFile(lockPath, owner)) break
-    const current = await readLockOwner(lockPath)
-    if (current === undefined) {
-      // Unparseable content is never written by a live owner of this version.
-      const info = await stat(lockPath).catch(() => undefined)
-      if (info !== undefined && Date.now() - info.mtimeMs > STORE_LOCK_CORRUPT_GRACE_MS) {
-        await unlink(lockPath).catch(() => undefined)
+  const releaseLocal = await localGateFor(key).acquire(deadline, signal)
+  try {
+    const lockPath = storeLockFile(config)
+    const owner: LockOwner = { pid: process.pid, token: randomUUID(), created: Date.now() }
+    for (;;) {
+      signal?.throwIfAborted()
+      if (await createLockFile(lockPath, owner)) break
+      const current = await readLockOwner(lockPath)
+      if (current === undefined) {
+        // Never written by this version, so its ownership is unknown. Do not
+        // guess from the clock: report it and leave the file alone.
+        throw new Error(
+          `xAI OAuth token store lock at ${lockPath} is unreadable; `
+          + 'remove it only after confirming no other process is signing in.',
+        )
+      }
+      if (processAlive(current.pid)) {
+        if (Date.now() >= deadline) {
+          throw new Error(
+            `xAI OAuth token store is locked by another process (pid ${current.pid}); `
+            + `waited ${STORE_LOCK_WAIT_MS} ms. Finish the other sign-in and retry.`,
+          )
+        }
+        await sleep(STORE_LOCK_POLL_MS, signal)
         continue
       }
-    } else if (!processAlive(current.pid)) {
+      if (Date.now() >= deadline) {
+        throw new Error(
+          `xAI OAuth token store lock from a dead process (pid ${current.pid}) could not be recovered `
+          + `within ${STORE_LOCK_WAIT_MS} ms.`,
+        )
+      }
       await reapDeadLock(lockPath, current.token)
-      continue
     }
-    if (Date.now() >= deadline) {
-      throw new Error(
-        `xAI OAuth token store is locked by another process (pid ${current?.pid ?? 'unknown'}); `
-        + `waited ${STORE_LOCK_WAIT_MS} ms. Finish the other sign-in and retry.`,
-      )
+    try {
+      signal?.throwIfAborted()
+      return await insideStoreTransaction.run(key, operation)
+    } finally {
+      const ownerNow = await readLockOwner(lockPath).catch(() => undefined)
+      if (ownerNow?.token === owner.token) await unlink(lockPath).catch(() => undefined)
     }
-    await sleep(STORE_LOCK_POLL_MS, signal)
-  }
-  heldInProcess.add(key)
-  try {
-    signal?.throwIfAborted()
-    return await operation()
   } finally {
-    heldInProcess.delete(key)
-    const ownerNow = await readLockOwner(lockPath).catch(() => undefined)
-    if (ownerNow?.token === owner.token) await unlink(lockPath).catch(() => undefined)
+    releaseLocal()
   }
 }
-
 export async function loadStoredTokens(config: OAuthConfig, home = homedir()): Promise<StoredTokens | null> {
   const canonical = await loadCanonicalTokens(config)
   if (canonical !== null && !await tokenWasRejected(config, canonical)) return canonical
@@ -731,7 +780,7 @@ export async function loadStoredTokens(config: OAuthConfig, home = homedir()): P
  */
 export async function refreshStoredTokens(
   config: OAuthConfig,
-  options: { force?: boolean; signal?: AbortSignal } = {},
+  options: { force?: boolean; signal?: AbortSignal; rejectedAccessToken?: string } = {},
 ): Promise<StoredTokens> {
   const tokens = await loadStoredTokens(config)
   if (tokens === null) throw missingTokenError()
@@ -749,6 +798,11 @@ export async function refreshStoredTokens(
   const operation = withStoreLock(config, options.signal, async () => {
     const current = await loadCanonicalTokens(config)
     if (current === null) throw missingTokenError()
+    if (options.rejectedAccessToken !== undefined && current.accessToken !== options.rejectedAccessToken) {
+      // The rejected request named a generation that is already gone: a newer
+      // token is in the store, so reuse it instead of rotating it again.
+      return current
+    }
     if (!generationMatches(current, generationOf(attempt))) return current
     if (options.force !== true && !tokenNeedsRefresh(current)) return current
     if (current.refreshToken === null) {
@@ -791,9 +845,14 @@ export async function getAccessToken(config: OAuthConfig, signal?: AbortSignal):
 /** Force a refresh after the upstream rejected the current access token. */
 export async function refreshAccessTokenAfterUnauthorized(
   config: OAuthConfig,
+  rejectedAccessToken?: string,
   signal?: AbortSignal,
 ): Promise<string> {
-  return (await refreshStoredTokens(config, { force: true, signal })).accessToken
+  return (await refreshStoredTokens(config, {
+    force: true,
+    ...rejectedAccessToken === undefined ? {} : { rejectedAccessToken },
+    signal,
+  })).accessToken
 }
 
 export interface DeviceCode {

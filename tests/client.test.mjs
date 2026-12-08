@@ -318,3 +318,20 @@ test('the login card renders the device code and never a token', async () => {
   view.unmount()
 })
 
+test('R4-D the dock does not render a stale percentage when the read failed', async () => {
+  const timers = frozenTimers()
+  const { calls, fetchImpl } = controlledFetch()
+  const { runtime, registered, ctx } = await loadModule({ timers, fetchImpl })
+  const QuotaDock = registered.get('conversation.composer.dock')
+  const view = runtime.mount(QuotaDock, { t: key => key, app: ctx, sessionId: 's1' })
+  await flush()
+  calls[0].resolve({
+    ok: true,
+    json: async () => ({ phase: 'signed-in', remainingPercent: 57, usedPercent: 43, usageUnavailable: true }),
+  })
+  await flush()
+  const text = flattenText(view.tree)
+  assert.match(text, /usage-unavailable/u)
+  assert.equal(text.includes('57'), false, `a stale percentage was rendered as current: ${text}`)
+  view.unmount()
+})
