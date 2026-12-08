@@ -42,6 +42,9 @@ within 5 minutes of expiry. Install it with:
   dsh-llm-xai-oauth daemon --install
   dsh-llm-xai-oauth daemon --uninstall
 
+Exit codes: 0 success, 1 usage or environment failure, 2 authorization
+required (the saved grant can no longer be used; run login --force).
+
 `)
 }
 
@@ -101,7 +104,9 @@ async function runLogin(force: boolean, visual = false): Promise<number> {
   if (result.tokens === null) {
     process.stderr.write(`${result.reason ?? 'xAI OAuth is not configured'}\n`)
     process.stderr.write('Re-run with --force from a terminal that can open auth.x.ai.\n')
-    return 1
+    // 2 is "authorization required": the saved grant cannot be reused. A usage
+    // or environment failure stays 1.
+    return result.needsAuthorization === true ? 2 : 1
   }
   if (!result.loggedIn) {
     process.stdout.write(`Reused SuperGrok token (${result.tokens.source}).\n`)

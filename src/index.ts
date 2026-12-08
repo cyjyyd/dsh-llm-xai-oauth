@@ -15,6 +15,7 @@ import z from '@deepseek-ai/schemastery'
 import { LlmError, resolveRetryPolicy, RetryPolicySchema } from '@deepseek-ai/dsh-llm'
 import type { RetryPolicyConfig } from '@deepseek-ai/dsh-llm'
 import { deepEqualJson } from './dsh-compat.js'
+import { isPermanentRefreshRejection } from './errors.js'
 import { MAX_TIMER_DELAY_MS } from '@deepseek-ai/dsh-timeout'
 import {
   DEFAULT_CONTEXT_WINDOW,
@@ -41,17 +42,42 @@ import {
 import type { XaiReasoningEffort } from './serialize.js'
 import { fetch as undiciFetch } from 'undici'
 
-function credentialFailureCode(error: unknown): 'MISSING_CREDENTIAL' | 'AUTH' | 'SERVER' {
+type CredentialFailureCode = 'MISSING_CREDENTIAL' | 'AUTH' | 'RATE_LIMIT' | 'SERVER'
+
+/**
+ * Map a credential failure onto the host's stable codes.
+ *
+ * A permanent refresh rejection is AUTH. A 5xx is SERVER, and a 429 is
+ * RATE_LIMIT (not AUTH): the token endpoint rate-limiting a refresh says
+ * nothing about whether the credential is valid, and its own `Retry-After`
+ * hint is preserved below instead of being dropped.
+ */
+export function credentialFailureCode(error: unknown): CredentialFailureCode {
+  if (isPermanentRefreshRejection(error)) return 'AUTH'
   const typed = error as { stage?: unknown; status?: unknown; code?: unknown; name?: unknown }
   const status = typeof typed.status === 'number' ? typed.status : undefined
   const code = typeof typed.code === 'string' ? typed.code : ''
-  if (status === 500 || (status !== undefined && status >= 500) || /^(?:ECONNRESET|ETIMEDOUT|ECONNREFUSED|UND_ERR_)/u.test(code)) {
-    return 'SERVER'
+  if (/^(?:ECONNRESET|ETIMEDOUT|ECONNREFUSED|UND_ERR_)/u.test(code)) return 'SERVER'
+  if (status !== undefined) {
+    if (status >= 500) return 'SERVER'
+    if (status === 429) return 'RATE_LIMIT'
+    if (status >= 400 && typed.stage === 'refresh') return 'AUTH'
   }
-  if (typed.stage === 'refresh' || typed.name === 'OAuthOperationError') return 'AUTH'
+  if (typed.stage === 'refresh') return 'AUTH'
   const message = error instanceof Error ? error.message : String(error)
   if (/no refresh_token|expired or unverified|not configured|re-run/u.test(message)) return 'MISSING_CREDENTIAL'
   return 'SERVER'
+}
+
+/** Facts the host contract accepts, only when the provider stated them. */
+function credentialFailureOptions(error: unknown): { status?: number; providerRetryAfterMs?: number } {
+  const typed = error as { status?: unknown; providerRetryAfterMs?: unknown }
+  return {
+    ...typeof typed.status === 'number' ? { status: typed.status } : {},
+    ...typeof typed.providerRetryAfterMs === 'number' && typed.providerRetryAfterMs > 0
+      ? { providerRetryAfterMs: typed.providerRetryAfterMs }
+      : {},
+  }
 }
 
 export { XaiAdapter, catalogModelFromListing, explicitResetAtMs, mergeXaiCatalog, providerRetryAfterMs } from './adapter.js'
@@ -308,7 +334,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
       throw new LlmError(
         error instanceof Error ? error.message : 'xAI OAuth token is unavailable',
         credentialFailureCode(error),
-        { cause: error },
+        { cause: error, ...credentialFailureOptions(error) },
       )
     }
   }
@@ -321,7 +347,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
       throw new LlmError(
         error instanceof Error ? error.message : 'xAI OAuth token refresh failed',
         credentialFailureCode(error),
-        { cause: error },
+        { cause: error, ...credentialFailureOptions(error) },
       )
     }
   }
