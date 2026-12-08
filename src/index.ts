@@ -53,6 +53,9 @@ type CredentialFailureCode = 'MISSING_CREDENTIAL' | 'AUTH' | 'RATE_LIMIT' | 'SER
  * hint is preserved below instead of being dropped.
  */
 export function credentialFailureCode(error: unknown): CredentialFailureCode {
+  // Guard the mapper itself: null/undefined and primitives have no fields, and
+  // asking for them must classify as a server/unknown failure, not throw.
+  if (typeof error !== 'object' || error === null) return 'SERVER'
   if (isPermanentRefreshRejection(error)) return 'AUTH'
   const typed = error as { stage?: unknown; status?: unknown; code?: unknown; name?: unknown }
   const status = typeof typed.status === 'number' ? typed.status : undefined
@@ -71,6 +74,7 @@ export function credentialFailureCode(error: unknown): CredentialFailureCode {
 
 /** Facts the host contract accepts, only when the provider stated them. */
 function credentialFailureOptions(error: unknown): { status?: number; providerRetryAfterMs?: number } {
+  if (typeof error !== 'object' || error === null) return {}
   const typed = error as { status?: unknown; providerRetryAfterMs?: unknown }
   return {
     ...typeof typed.status === 'number' ? { status: typed.status } : {},

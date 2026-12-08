@@ -245,9 +245,12 @@ test('bootstrap reuses a local token, skips login, and writes dsh defaults', asy
       loggedIn = true
       throw new Error('login should not run')
     },
+    // R4-A: reuse now needs server evidence; this test supplies the seam.
+    verify: async () => undefined,
     applyDefault: async () => 'file',
   })
   assert.equal(result.tokens?.accessToken, 'abc')
+  assert.equal(result.verified, true)
   assert.equal(result.loggedIn, false)
   assert.equal(result.dsh, 'file')
   assert.equal(loggedIn, false)
@@ -1220,16 +1223,19 @@ test('account issues keep a temporary failure signed in and name exhaustion', ()
 test('a billing 401 refreshes once and keeps the login', async () => {
   let reads = 0
   let refreshes = 0
+  // The refresh really rotates the store: a commit is only accepted when the
+  // store still holds the generation the successful retry read used.
+  let accessToken = 'expired-access-token'
   const reader = {
     async loadTokens() {
       return {
-        accessToken: 'rejected-access-token', refreshToken: 'live-refresh-token',
+        accessToken, refreshToken: 'live-refresh-token',
         expiresAt: Date.now() + 3_600_000, clientId: null, source: 'grok-bridge',
       }
     },
     async discardRejected() { throw new Error('a billing refusal must not discard the login') },
-    async accessToken() { return 'expired-access-token' },
-    async refreshAfterUnauthorized() { refreshes += 1; return 'fresh-access-token' },
+    async accessToken() { return accessToken },
+    async refreshAfterUnauthorized() { refreshes += 1; accessToken = 'fresh-access-token'; return accessToken },
     async startDevice() { throw new Error('unused') },
     async pollDevice() { throw new Error('unused') },
     async open() { return false },

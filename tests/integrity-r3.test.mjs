@@ -622,7 +622,8 @@ test('R3-03 a resource 400 invalid_grant triggers one refresh and never retires'
     const status = await session.refreshUsage(true)
     assert.equal(billingRequests, 1)
     assert.equal(tokenRequests, 1)
-    assert.equal(status.phase, 'signed-in')
+    // R4-A: a resource denial after a failed refresh is not server evidence.
+    assert.notEqual(status.phase, 'signed-in')
     assert.equal(status.usageUnavailable, true)
     assert.equal(status.issue, 'temporary-unavailable')
     assert.equal((await readTokens(config.authFile)).refresh_token, 'live-refresh')
@@ -714,6 +715,7 @@ test('R3-04 bootstrap does not reuse or write defaults when verification fails',
     assert.notEqual(result.tokens, null)
     assert.equal(result.loggedIn, false)
     assert.equal(result.dsh, 'skipped')
+    assert.equal(result.verified, false)
     assert.equal(applied, 0)
     assert.match(String(result.reason), /verif/u)
     assert.equal((await readTokens(config.authFile)).refresh_token, 'old-refresh')

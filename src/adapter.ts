@@ -69,7 +69,7 @@ export interface XaiAdapterOptions {
   options: () => XaiConnectionOptions
   resolveAccessToken: (connection: XaiConnectionOptions) => Promise<string>
   /** Called after HTTP 401/403 so the next attempt can use a fresh token. */
-  refreshAccessToken?: (connection: XaiConnectionOptions) => Promise<string>
+  refreshAccessToken?: (connection: XaiConnectionOptions, rejectedAccessToken?: string) => Promise<string>
   resolveAttachments?: () => AttachmentStore | undefined
   /** Live SuperGrok catalog; when present it outranks the static fallback. */
   liveCatalog?: () => readonly XaiCatalogModel[] | undefined
@@ -450,7 +450,9 @@ export class XaiAdapter extends LlmAdapter {
         && this.config.refreshAccessToken !== undefined
         && (error.code === 'AUTH' || error.failure.status === 401 || error.failure.status === 403)
       ) {
-        accessToken = await this.config.refreshAccessToken(connection)
+        // The refused generation travels with the request so a refresh that is
+        // already superseded reuses the newer verified token.
+        accessToken = await this.config.refreshAccessToken(connection, accessToken)
         iterator = startRequest(accessToken)[Symbol.asyncIterator]()
         try {
           while (true) {
