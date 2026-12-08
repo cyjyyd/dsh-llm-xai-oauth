@@ -1184,6 +1184,7 @@ test('credit reset time is explicit and never estimated', () => {
   assert.equal(parsed.snapshot.resetsAt, Date.parse('2023-11-15T00:00:00.000Z'))
   assert.equal(snapshotFromPayloads({ config: { creditUsagePercent: 20 } }, null, now).snapshot.resetsAt, undefined)
   assert.equal(resetAtFromPayload({ retry_after: 30 }, now), undefined)
+  assert.equal(resetAtFromPayload({ saved_at: '2023-11-15T00:00:00.000Z' }, now), undefined)
 })
 
 test('account issues keep a temporary failure signed in and name exhaustion', () => {

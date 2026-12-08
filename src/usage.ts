@@ -69,9 +69,9 @@ export function usedPercentFromBilling(payload: unknown): number | null {
   return typeof used === 'number' && Number.isFinite(used) ? used : null
 }
 
-/** A future reset instant explicitly present in a billing or user payload. */
+/** A future credit reset instant explicitly named by the billing payload. */
 export function resetAtFromPayload(payload: unknown, now = Date.now()): number | undefined {
-  const values = namedValues(payload, /reset/u)
+  const values = namedValues(payload, /^(?:credit|usage|quota)?_?reset(?:_at|At|Time)?$/u)
   for (const value of values) {
     const parsed = typeof value === 'number'
       ? value > 1_000_000_000_000 ? value : value * 1000

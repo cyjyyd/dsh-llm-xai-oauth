@@ -256,7 +256,7 @@ window.__ModuleLoader__.load({
       if (!grokSelected) return null
       const percent = formatPercent(status.remainingPercent)
       const reset = typeof status.resetsAt === 'number' ? t('reset-at', { time: formatClock(status.resetsAt) }) : t('reset-unknown')
-      const details = h('div', { key: 'details', style: { ...dockStyle(), marginLeft: 18 } }, [
+      const details = h('div', { key: 'details', style: { ...dockStyle(), marginLeft: 18, color: 'var(--dsw-alias-label-secondary)', background: 'transparent' } }, [
         status.plan || '',
         reset,
         typeof status.usageFetchedAt === 'number' ? t('last-read', { time: formatClock(status.usageFetchedAt) }) : '',
