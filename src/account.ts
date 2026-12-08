@@ -184,6 +184,26 @@ interface PendingGrant {
 
 const USAGE_FRESH_MS = 30_000
 
+/** True when the provider explicitly refused the access token. */
+function isAccessDenied(error: unknown): boolean {
+  if (typeof error !== 'object' || error === null) return false
+  return (error as { accessDenied?: unknown }).accessDenied === true
+}
+
+/** The generation that was actually refused, when it is known. */
+function accessDeniedGeneration(error: unknown): string | undefined {
+  if (!isAccessDenied(error)) return undefined
+  const value = (error as { rejectedGeneration?: unknown }).rejectedGeneration
+  return typeof value === 'string' && value.length > 0 ? value : undefined
+}
+
+/** Keep the refusal context when a refresh cannot prove the grant either way. */
+function markAccessDenied(error: unknown, generation: string): Error {
+  const target = error instanceof Error ? error : new Error(String(error))
+  Object.assign(target, { accessDenied: true, rejectedGeneration: generation })
+  return target
+}
+
 interface CreditRead {
   snapshot: CreditSnapshot | null
   /** The access token the snapshot was actually read with. */
@@ -212,6 +232,8 @@ export class AccountSession {
   private currentGeneration = ''
   /** Access token the authorization server last accepted in this session. */
   private verifiedGeneration = ''
+  /** Generation an explicit refusal already invalidated; retried on demand only. */
+  private deniedGeneration = ''
   private reauthorizationRequired = false
   private issue: AccountIssue | undefined
   private plan: string | undefined
@@ -298,6 +320,7 @@ export class AccountSession {
     if (stored === null) return this.view()
     const generation = stored.accessToken
     const verifying = this.verifiedGeneration !== generation
+    if (verifying && !force && this.deniedGeneration === generation) return this.view()
     if (!verifying && !this.signedIn) return this.view()
     if (!force && !verifying
       && this.usage !== undefined
@@ -329,6 +352,7 @@ export class AccountSession {
       this.usageToken = effective
       this.currentGeneration = effective
       this.verifiedGeneration = effective
+      this.deniedGeneration = ''
       this.signedIn = true
       this.unverified = false
       this.reauthorizationRequired = false
@@ -341,28 +365,44 @@ export class AccountSession {
     } catch (error) {
       if (epoch !== this.usageEpoch) return this.view()
       const latest = await this.loadTokens()
-      // The read that failed must still describe the generation in the store;
-      // an external switch means this result says nothing about the new one.
-      if (latest === null || latest.accessToken !== generation) return this.view()
       const issue = classifyAccountIssue(error)
-      this.issue = issue
-      this.usageFailure = true
+      const target = accessDeniedGeneration(error) ?? generation
       if (issue === 'refresh-rejected') {
-        // The oauth transaction retires the credential; the session only
-        // reflects the resulting state.
-        this.signedIn = false
-        this.unverified = false
-        this.reauthorizationRequired = true
-        this.usage = undefined
-        this.plan = undefined
-        this.usageToken = ''
-        this.verifiedGeneration = ''
+        // The oauth transaction retires that exact generation. Publish the
+        // requirement even when the store is already gone, but never let a
+        // stale rejection describe a different generation.
+        if (latest === null || latest.accessToken === target) {
+          this.issue = issue
+          this.signedIn = false
+          this.unverified = false
+          this.reauthorizationRequired = true
+          this.usage = undefined
+          this.plan = undefined
+          this.usageToken = ''
+          this.verifiedGeneration = ''
+          this.deniedGeneration = ''
+        }
+        this.usageFailure = true
         return this.view()
       }
-      // A resource denial, or a failed verification, is not proof the grant is
-      // dead and never deletes anything. Without server evidence this
-      // generation is not "signed in"; a generation verified earlier stays
-      // recoverable through a temporary network failure.
+      // A failure says nothing about a generation the store no longer holds.
+      if (latest === null || (latest.accessToken !== target && latest.accessToken !== generation)) {
+        return this.view()
+      }
+      this.issue = issue
+      this.usageFailure = true
+      if (isAccessDenied(error)) {
+        // An explicit refusal ends the verified claim for this generation
+        // without deleting the recoverable credential. It is not retried
+        // automatically until the grant changes or the user asks for a refresh.
+        this.signedIn = false
+        this.unverified = true
+        this.verifiedGeneration = ''
+        this.deniedGeneration = target
+        return this.view()
+      }
+      // A transport-only failure keeps a generation that was already verified
+      // recoverable; a never-verified generation is not "signed in".
       if (this.verifiedGeneration === generation) {
         this.signedIn = true
       } else {
@@ -397,14 +437,25 @@ export class AccountSession {
     } catch (error) {
       if (!(error instanceof CreditUnauthorized)) throw error
     }
-    const refreshed = await this.reader.refreshAfterUnauthorized(this.config, token)
+    let refreshed: string
+    try {
+      refreshed = await this.reader.refreshAfterUnauthorized(this.config, token)
+    } catch (error) {
+      // Keep the refusal context: the failed refresh alone would look like a
+      // transport problem and wrongly preserve a verified claim.
+      throw markAccessDenied(error, token)
+    }
     if (refreshed === token) return { snapshot: null, token: refreshed }
     this.issue = 'refresh-succeeded'
     // The retry is read with the new token and reported with it, so the
     // snapshot is committed against the generation that actually produced it.
-    return { snapshot: await read(refreshed), token: refreshed }
+    try {
+      return { snapshot: await read(refreshed), token: refreshed }
+    } catch (error) {
+      if (!(error instanceof CreditUnauthorized)) throw error
+      throw markAccessDenied(error, refreshed)
+    }
   }
-
   dispose(): void {
     this.stopPending()
   }
@@ -483,6 +534,7 @@ export class AccountSession {
     if (generation !== this.currentGeneration) {
       // A different credential invalidates every cached fact about the old one.
       this.currentGeneration = generation
+      this.deniedGeneration = ''
       this.usage = undefined
       this.usageToken = ''
       this.plan = undefined

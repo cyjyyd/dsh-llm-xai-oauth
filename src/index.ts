@@ -26,7 +26,7 @@ import {
   mergeXaiCatalog,
 } from './adapter.js'
 import type { XaiCatalogModel, XaiConnectionOptions } from './adapter.js'
-import { createAccountSession } from './account.js'
+import { createAccountSession, readCreditSnapshot } from './account.js'
 import type { AccountSession, PublicAccountStatus } from './account.js'
 import { bootstrapXaiOAuth } from './bootstrap.js'
 import {
@@ -37,6 +37,7 @@ import {
   defaultOAuthConfig,
   getAccessToken,
   refreshAccessTokenAfterUnauthorized,
+  refreshStoredTokens,
   proxyDispatcher,
 } from './oauth.js'
 import type { XaiReasoningEffort } from './serialize.js'
@@ -303,11 +304,6 @@ export function resolveAdapterOptions(config: Config): XaiConnectionOptions {
 
 export async function apply(ctx: Context, config: Config): Promise<void> {
   const oauth = defaultOAuthConfig()
-  const ready = bootstrapXaiOAuth(oauth, ctx).catch((error: unknown) => {
-    ctx.logger.warn('llm-xai-oauth: startup token search / login did not finish')
-    ctx.logger.warn(error)
-    return undefined
-  })
 
   const current: () => Config = () => plainConfig(config)
   let lastRaw: Config | undefined
@@ -330,6 +326,30 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
   }
   options()
 
+  // Bootstrap needs a verifier that uses this route's real endpoint. One
+  // bounded authenticated read proves an access-only grant; a refresh-bearing
+  // grant is proved by one forced refresh.
+  const ready = bootstrapXaiOAuth(oauth, ctx, {
+    verify: async candidate => {
+      if (candidate.refreshToken !== null) {
+        await refreshStoredTokens(oauth, { force: true })
+        return
+      }
+      const connection = options()
+      const snapshot = await readCreditSnapshot(
+        connection.baseURL,
+        candidate.accessToken,
+        connection.clientVersion,
+        connection.clientMode,
+      )
+      if (snapshot === null) throw new Error('the xAI endpoint did not confirm the saved access token')
+    },
+  }).catch((error: unknown) => {
+    ctx.logger.warn('llm-xai-oauth: startup token search / login did not finish')
+    ctx.logger.warn(error)
+    return undefined
+  })
+
   const resolveAccessToken = async (): Promise<string> => {
     await ready
     try {
@@ -343,10 +363,16 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
     }
   }
 
-  const refreshAccessToken = async (): Promise<string> => {
+  const refreshAccessToken = async (
+    connection: XaiConnectionOptions,
+    rejectedAccessToken?: string,
+  ): Promise<string> => {
+    void connection
     await ready
     try {
-      return await refreshAccessTokenAfterUnauthorized(oauth)
+      // The refused generation travels with the retry so a store that another
+      // process already rotated is reused instead of rotated again.
+      return await refreshAccessTokenAfterUnauthorized(oauth, rejectedAccessToken)
     } catch (error) {
       throw new LlmError(
         error instanceof Error ? error.message : 'xAI OAuth token refresh failed',

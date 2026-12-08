@@ -237,7 +237,7 @@ test('R3-01 a live owner held beyond two seconds is never stolen by a second pro
   }
 })
 
-test('R3-01 a dead owner is reaped, and a live foreign lock is neither stolen nor released', { timeout: 30_000 }, async () => {
+test('R3-01/R5-01 a dead owner fails closed, manual removal recovers, a live foreign lock is untouched', { timeout: 30_000 }, async () => {
   const dead = spawnSync(process.execPath, ['-e', ''], { stdio: 'ignore' })
   let requests = 0
   const { server, base } = await listen((request, body, response) => {
@@ -248,16 +248,23 @@ test('R3-01 a dead owner is reaped, and a live foreign lock is neither stolen no
   const home2 = await mkdtemp(join(tmpdir(), 'r3-foreign-lock-'))
   try {
     const config = configFor(home, base)
-    await writeFile(config.authFile, JSON.stringify({
+    const original = JSON.stringify({
       access_token: 'old-access', refresh_token: 'old-refresh', expires_at: Date.now() - 1000,
-    }))
-    await writeFile(lockPathFor(home), JSON.stringify({ pid: dead.pid, token: 'dead-token', created: Date.now() }))
-    const startedAt = Date.now()
+    })
+    await writeFile(config.authFile, original)
+    const deadLock = JSON.stringify({ pid: dead.pid, token: 'dead-token', created: Date.now() })
+    await writeFile(lockPathFor(home), deadLock)
+    // R5-01: automatic recovery cannot be made atomic on a plain filesystem, so
+    // a dead owner fails closed and the file is left exactly as it was.
+    await assert.rejects(() => refreshStoredTokens(config, { force: true }), /no longer running/u)
+    assert.equal(requests, 0)
+    assert.equal(await readFile(config.authFile, 'utf8'), original)
+    assert.equal(await readFile(lockPathFor(home), 'utf8'), deadLock)
+    // The documented manual recovery is removing that exact file.
+    await rm(lockPathFor(home), { force: true })
     const tokens = await refreshStoredTokens(config, { force: true })
-    const elapsed = Date.now() - startedAt
     assert.equal(tokens.accessToken, 'rotated-1')
-    assert.equal(elapsed < 2000, true, `dead-owner recovery took ${elapsed} ms`)
-    assert.equal(existsSync(lockPathFor(home)), false)
+    assert.equal(requests, 1)
 
     // A parseable lock whose owner is alive is not ours: it must survive even
     // an abandoned wait, and our release must not unlink it.
@@ -271,7 +278,7 @@ test('R3-01 a dead owner is reaped, and a live foreign lock is neither stolen no
     try {
       await assert.rejects(
         () => refreshStoredTokens(config2, { force: true, signal: controller.signal }),
-        /stop waiting/,
+        /stop waiting/u,
       )
     } finally {
       clearTimeout(timer)
@@ -283,7 +290,6 @@ test('R3-01 a dead owner is reaped, and a live foreign lock is neither stolen no
     await rm(home2, { recursive: true, force: true })
   }
 })
-
 // ---------------------------------------------------------------------------
 // R3-02: compare-and-commit / compare-and-retire inside one transaction.
 // ---------------------------------------------------------------------------

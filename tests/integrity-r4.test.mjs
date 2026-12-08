@@ -489,10 +489,10 @@ test('R4-B an account read reuses the rotated generation after a delayed 401', {
 // C: lock recovery without age-based ownership guesses.
 // ---------------------------------------------------------------------------
 
-test('R4-C concurrent recovery of a dead owner stays single and leaves no artifacts', { timeout: 30_000 }, async () => {
+test('R4-C/R5-01 a dead owner fails closed for every contender; manual removal then serializes', { timeout: 30_000 }, async () => {
   const home = await mkdtemp(join(tmpdir(), 'r4-concurrent-reap-'))
   const dead = spawn(process.execPath, ['-e', ''], { stdio: 'ignore' })
-  await new Promise(resolve => setTimeout(resolve, 300))
+  await new Promise(resolve => dead.once('exit', resolve))
   let tokenRequests = 0
   const { server, base } = await listen((request, body, response) => {
     if (!body.includes('grant_type=refresh_token')) return json(response, 400, { error: 'unexpected' })
@@ -501,17 +501,31 @@ test('R4-C concurrent recovery of a dead owner stays single and leaves no artifa
   })
   try {
     const config = configFor(home, base)
-    await writeFile(config.authFile, JSON.stringify({
+    const original = JSON.stringify({
       access_token: 'old-access', refresh_token: 'old-refresh', expires_at: Date.now() - 1000,
-    }))
-    await writeFile(join(home, 'refresh.lock'), JSON.stringify({
-      pid: dead.pid, token: 'dead-token', created: Date.now(),
-    }))
+    })
+    await writeFile(config.authFile, original)
+    const deadLock = JSON.stringify({ pid: dead.pid, token: 'dead-token', created: Date.now() })
+    await writeFile(join(home, 'refresh.lock'), deadLock)
     const first = runWorker({ R3_MODE: 'refresh', R3_FORCE: '1', R3_CONFIG: JSON.stringify(config) })
     const second = runWorker({ R3_MODE: 'refresh', R3_FORCE: '1', R3_CONFIG: JSON.stringify(config) })
     const [a, b] = await Promise.all([first.exited, second.exited])
-    assert.equal(a.code, 0, a.stderr)
-    assert.equal(b.code, 0, b.stderr)
+    // Both fail closed: no automatic detachment of a lock whose owner is dead.
+    assert.equal(a.code, 1)
+    assert.equal(b.code, 1)
+    assert.equal(tokenRequests, 0)
+    assert.equal(await readFile(join(home, 'refresh.lock'), 'utf8'), deadLock)
+    assert.equal(await readFile(config.authFile, 'utf8'), original)
+    // After the documented manual removal, one refresh wins and the other
+    // reuses its generation.
+    await rm(join(home, 'refresh.lock'), { force: true })
+    // Non-forced: whichever loads first refreshes the expired grant, the other
+    // reuses the rotated generation whether it loaded before or after.
+    const third = runWorker({ R3_MODE: 'refresh', R3_FORCE: '0', R3_CONFIG: JSON.stringify(config) })
+    const fourth = runWorker({ R3_MODE: 'refresh', R3_FORCE: '0', R3_CONFIG: JSON.stringify(config) })
+    const [c, d] = await Promise.all([third.exited, fourth.exited])
+    assert.equal(c.code, 0, c.stderr)
+    assert.equal(d.code, 0, d.stderr)
     assert.equal(tokenRequests, 1)
     const entries = await readdir(home)
     assert.deepEqual(entries.filter(name => name.startsWith('refresh.lock')), [])
@@ -520,7 +534,6 @@ test('R4-C concurrent recovery of a dead owner stays single and leaves no artifa
     await rm(home, { recursive: true, force: true })
   }
 })
-
 // ---------------------------------------------------------------------------
 // D: generation-checked state, stale display, and mapper guards.
 // ---------------------------------------------------------------------------
