@@ -392,13 +392,20 @@ export class AccountSession {
       this.issue = issue
       this.usageFailure = true
       if (isAccessDenied(error)) {
-        // An explicit refusal ends the verified claim for this generation
-        // without deleting the recoverable credential. It is not retried
-        // automatically until the grant changes or the user asks for a refresh.
+        // An explicit refusal ends the verified claim for the generation that
+        // was actually refused, without deleting the recoverable credential.
+        // When a refresh rotated the store, that generation is the rotated one:
+        // adopt it as current and drop the refused generation's cached facts.
         this.signedIn = false
         this.unverified = true
         this.verifiedGeneration = ''
         this.deniedGeneration = target
+        if (latest.accessToken === target && target !== generation) {
+          this.currentGeneration = target
+          this.usage = undefined
+          this.usageToken = ''
+          this.plan = undefined
+        }
         return this.view()
       }
       // A transport-only failure keeps a generation that was already verified
@@ -445,10 +452,10 @@ export class AccountSession {
       // transport problem and wrongly preserve a verified claim.
       throw markAccessDenied(error, token)
     }
-    if (refreshed === token) return { snapshot: null, token: refreshed }
     this.issue = 'refresh-succeeded'
-    // The retry is read with the new token and reported with it, so the
-    // snapshot is committed against the generation that actually produced it.
+    // Always retry the resource, even when the refresh returned the same token
+    // text: an unchanged string is not proof that the refusal went away (the
+    // expiry or refresh token may have changed). A retry denial is a denial.
     try {
       return { snapshot: await read(refreshed), token: refreshed }
     } catch (error) {
@@ -532,9 +539,11 @@ export class AccountSession {
     }
     const generation = tokens.accessToken
     if (generation !== this.currentGeneration) {
-      // A different credential invalidates every cached fact about the old one.
+      // A different credential invalidates every cached fact about the old one,
+      // but a denial marker for the generation the store just moved to stays
+      // (otherwise the next poll would re-probe an already refused token).
+      if (this.deniedGeneration !== generation) this.deniedGeneration = ''
       this.currentGeneration = generation
-      this.deniedGeneration = ''
       this.usage = undefined
       this.usageToken = ''
       this.plan = undefined
