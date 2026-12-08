@@ -5,6 +5,7 @@ window.__ModuleLoader__.load({
     const h = React.createElement
     const { useEffect, useState } = React
     const NS = 'llm-xai-oauth'
+    const GROK_ICON = '<svg viewBox="0 0 36 36" width="14" height="14" aria-hidden="true"><path fill="currentColor" d="M18 8.2c1.7 0 3.2.5 4.4 1.3-1.6.4-3 1.4-4 2.6-.9-1.4-2.3-2.5-4-3.1 1.1-.5 2.3-.8 3.6-.8Z"/><path fill="currentColor" d="M11.2 12.4c2.2 1.2 3.8 3.4 4.3 5.9-1.5.2-3.1-.1-4.5-.9-1.4-.8-2.4-2-3-3.5.8-.8 1.9-1.3 3.2-1.5Z"/><path fill="currentColor" d="M24.8 12.4c1.3.2 2.4.7 3.2 1.5-.6 1.5-1.6 2.7-3 3.5-1.4.8-3 .1-4.5.9.5-2.5 2.1-4.7 4.3-5.9Z"/><path fill="currentColor" d="M18 16.2c1.6 0 3 1.2 3.2 2.8-.9 1.6-2 2.9-3.2 4-1.2-1.1-2.3-2.4-3.2-4 .2-1.6 1.6-2.8 3.2-2.8Z"/><path fill="currentColor" d="M12.4 20.6c1.5.6 2.7 1.7 3.4 3.1-1.8.7-3.2 2-4.1 3.6-.7-1.6-.8-3.4-.2-5.1.2-.5.5-1.1.9-1.6Z"/><path fill="currentColor" d="M23.6 20.6c.4.5.7 1.1.9 1.6.6 1.7.5 3.5-.2 5.1-.9-1.6-2.3-2.9-4.1-3.6.7-1.4 1.9-2.5 3.4-3.1Z"/></svg>'
 
     const EN = {
       title: 'SuperGrok',
@@ -19,7 +20,7 @@ window.__ModuleLoader__.load({
       cancel: 'Cancel',
       'signed-in': 'Signed in',
       'sign-in-again': 'Sign in again',
-      remaining: '{percent}% remaining',
+      remaining: '{percent}%',
       'usage-unavailable': 'Credit is temporarily unavailable.',
       'refresh-succeeded': 'Sign-in refreshed',
       'quota-exhausted': 'Credit is exhausted.',
@@ -27,6 +28,19 @@ window.__ModuleLoader__.load({
       'reset-unknown': 'Reset unknown',
       'reset-at': 'Resets {time}',
       'last-read': 'Last read {time}',
+      used: 'Used',
+      period: 'Period',
+      weekly: 'Weekly',
+      monthly: 'Monthly',
+      'period-start': 'Period start',
+      prepaid: 'Prepaid balance',
+      'monthly-used': 'Monthly used',
+      'monthly-limit': 'Monthly limit',
+      'on-demand-used': 'On-demand used',
+      'on-demand-cap': 'On-demand cap',
+      'unified-billing': 'Unified billing',
+      yes: 'Yes',
+      no: 'No',
       details: 'Credit details',
       'reauthorize': 'The saved sign-in expired. Sign in again to restore credit.',
       'reauthorize-action': 'Sign in again',
@@ -48,7 +62,7 @@ window.__ModuleLoader__.load({
       cancel: '取消',
       'signed-in': '已登录',
       'sign-in-again': '重新登录',
-      remaining: '剩余 {percent}%',
+      remaining: '{percent}%',
       'usage-unavailable': '额度暂时无法读取。',
       'refresh-succeeded': '登录已刷新',
       'quota-exhausted': '额度已用完。',
@@ -56,6 +70,19 @@ window.__ModuleLoader__.load({
       'reset-unknown': '重置时间未知',
       'reset-at': '{time} 重置',
       'last-read': '最近读取 {time}',
+      used: '已用',
+      period: '周期',
+      weekly: '每周',
+      monthly: '每月',
+      'period-start': '周期开始',
+      prepaid: '预付余额',
+      'monthly-used': '本月已用',
+      'monthly-limit': '本月额度',
+      'on-demand-used': '按量已用',
+      'on-demand-cap': '按量上限',
+      'unified-billing': '统一计费',
+      yes: '是',
+      no: '否',
       details: '额度详情',
       'reauthorize': '保存的登录已失效，重新登录后才能读取额度。',
       'reauthorize-action': '重新登录',
@@ -253,53 +280,79 @@ window.__ModuleLoader__.load({
       const grokSelected = useGrokRoute(app, sessionId)
       const { status, post } = useAccount(60000, grokSelected)
       const [open, setOpen] = useState(false)
+      const rootRef = React.useRef(null)
+      useEffect(() => {
+        if (!open) return undefined
+        const close = event => {
+          if (rootRef.current !== null && rootRef.current.contains(event.target)) return
+          setOpen(false)
+        }
+        const escape = event => { if (event.key === 'Escape') setOpen(false) }
+        document.addEventListener('pointerdown', close)
+        document.addEventListener('keydown', escape)
+        return () => {
+          document.removeEventListener('pointerdown', close)
+          document.removeEventListener('keydown', escape)
+        }
+      }, [open])
       if (!grokSelected) return null
       const percent = formatPercent(status.remainingPercent)
-      const reset = typeof status.resetsAt === 'number' ? t('reset-at', { time: formatClock(status.resetsAt) }) : t('reset-unknown')
-      const details = h('div', { key: 'details', style: { ...dockStyle(), marginLeft: 18, color: 'var(--dsw-alias-label-secondary)', background: 'transparent' } }, [
-        status.plan || '',
-        reset,
-        typeof status.usageFetchedAt === 'number' ? t('last-read', { time: formatClock(status.usageFetchedAt) }) : '',
-        status.issue === 'temporary-unavailable' ? t('usage-unavailable') : '',
-      ].filter(Boolean).join(' · '))
-      if (status.issue === 'quota-exhausted') {
-        return h('div', {}, [
-          h('button', { key: 'summary', type: 'button', style: dockStyle(), onClick: () => setOpen(value => !value) }, t('quota-exhausted')),
-          open ? details : null,
-        ])
-      }
-      if (status.phase === 'waiting') {
-        return h('span', { role: 'status', style: dockStyle() }, t('dock-waiting'))
-      }
-      if (status.phase !== 'signed-in' || percent === '') {
-        if (status.reauthorizationRequired || status.phase !== 'signed-in') {
-          return h('button', {
-            type: 'button', style: { ...dockStyle(), cursor: 'pointer' },
-            onClick: () => post('/login'),
-          }, status.reauthorizationRequired ? t('reauthorize-action') : t('dock-sign-in'))
-        }
-        return status.phase === 'signed-in' && status.usageUnavailable
-          ? h('div', {}, [
-            h('button', { key: 'summary', type: 'button', style: dockStyle(), onClick: () => setOpen(value => !value) }, t('usage-unavailable')),
-            open ? details : null,
-          ])
-          : null
-      }
-      return h('div', {}, [
+      const reset = typeof status.resetsAt === 'number' ? t('reset-at', { time: formatClock(status.resetsAt) }) : ''
+      const summary = status.issue === 'quota-exhausted'
+        ? t('quota-exhausted')
+        : status.phase === 'waiting'
+          ? t('dock-waiting')
+          : percent !== ''
+            ? t('remaining', { percent })
+            : status.reauthorizationRequired || status.phase !== 'signed-in'
+              ? (status.reauthorizationRequired ? t('reauthorize-action') : t('dock-sign-in'))
+              : status.usageUnavailable ? t('usage-unavailable') : ''
+      if (summary === '') return null
+      const rows = [
+        ['plan', t('title'), status.plan],
+        ['used', t('used'), typeof status.usedPercent === 'number' ? `${formatPercent(status.usedPercent)}%` : ''],
+        ['period', t('period'), status.period === 'weekly' ? t('weekly') : status.period === 'monthly' ? t('monthly') : ''],
+        ['start', t('period-start'), formatClock(status.periodStart)],
+        ['reset', t('reset-at', { time: '' }).replace(/\s+$/u, ''), formatClock(status.resetsAt)],
+        ['prepaid', t('prepaid'), money(status.prepaidCents)],
+        ['monthly-used', t('monthly-used'), money(status.monthlyUsedCents)],
+        ['monthly-limit', t('monthly-limit'), money(status.monthlyLimitCents)],
+        ['on-demand-used', t('on-demand-used'), money(status.onDemandUsedCents)],
+        ['on-demand-cap', t('on-demand-cap'), money(status.onDemandCapCents)],
+        ['unified', t('unified-billing'), typeof status.unifiedBilling === 'boolean' ? t(status.unifiedBilling ? 'yes' : 'no') : ''],
+        ['read', t('last-read', { time: '' }).replace(/\s+$/u, ''), formatClock(status.usageFetchedAt)],
+      ].filter(row => row[2] !== '')
+      return h('span', { ref: rootRef, style: { position: 'relative', display: 'inline-flex', minWidth: 0 } }, [
         h('button', {
-          key: 'summary', type: 'button', role: 'status', style: dockStyle(),
-          'aria-label': `${t('dock-label')} ${percent}%`,
-          onClick: () => setOpen(value => !value),
+          key: 'pill', type: 'button', style: dockStyle(open),
+          'aria-haspopup': 'dialog', 'aria-expanded': open,
+          'aria-label': `${t('dock-label')} ${summary}${reset === '' ? '' : ` · ${reset}`}`,
+          onClick: () => {
+            if (status.phase !== 'signed-in' && status.issue !== 'quota-exhausted') post('/login')
+            else setOpen(value => !value)
+          },
         }, [
-          h('span', { key: 'track', 'aria-hidden': true, style: trackStyle() }, h('span', { style: {
+          h('span', { key: 'icon', 'aria-hidden': true, style: { display: 'inline-flex', width: 14, height: 14, flex: 'none' }, dangerouslySetInnerHTML: { __html: GROK_ICON } }),
+          percent === '' ? null : h('span', { key: 'track', 'aria-hidden': true, style: trackStyle() }, h('span', { style: {
             display: 'block', height: '100%', width: `${Math.max(0, Math.min(100, status.remainingPercent))}%`,
             background: creditColor(status.remainingPercent),
           } })),
-          h('span', { key: 'label' }, status.issue === 'refresh-succeeded'
-            ? `${t('refresh-succeeded')} · ${t('remaining', { percent })}`
-            : t('remaining', { percent })),
+          h('span', { key: 'label', style: { minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis' } }, summary),
         ]),
-        open ? details : null,
+        open ? h('div', { key: 'dialog', role: 'dialog', 'aria-label': t('details'), style: dialogStyle() }, [
+          h('div', { key: 'title', style: dialogTitleStyle() }, [
+            h('span', { key: 'name', style: { display: 'inline-flex', alignItems: 'center', gap: 6 } }, [
+              h('span', { key: 'icon', 'aria-hidden': true, style: { display: 'inline-flex', width: 14, height: 14 }, dangerouslySetInnerHTML: { __html: GROK_ICON } }),
+              t('details'),
+            ]),
+            h('span', { key: 'value' }, summary),
+          ]),
+          h('div', { key: 'rule', style: { marginBottom: 10, borderTop: '0.5px solid var(--dsw-alias-border-l2)' } }),
+          h('dl', { key: 'rows', style: dialogRowsStyle() }, rows.flatMap(row => [
+            h('dt', { key: `${row[0]}-label` }, row[1]),
+            h('dd', { key: `${row[0]}-value`, style: { margin: 0, color: 'var(--dsw-alias-label-secondary)', textAlign: 'right' } }, row[2]),
+          ])),
+        ]) : null,
       ])
     }
 
@@ -324,11 +377,35 @@ window.__ModuleLoader__.load({
     function rowStyle() {
       return { display: 'flex', gap: 8, flexWrap: 'wrap' }
     }
-    function dockStyle() {
+    function dockStyle(open) {
       return {
-        display: 'flex', alignItems: 'center', gap: 8, margin: '4px 2px 0',
-        color: 'var(--dsw-alias-label-secondary)', fontSize: 12, lineHeight: 1.2,
+        display: 'inline-flex', alignItems: 'center', gap: 6, boxSizing: 'border-box',
+        maxWidth: '100%', padding: '1px 8px', border: 'none', borderRadius: 'var(--dsw-radius-sm)',
+        background: open ? 'var(--dsw-alias-interactive-bg-hover)' : 'transparent',
+        color: open ? 'var(--dsw-alias-label-secondary)' : 'var(--dsw-alias-label-tertiary)',
+        font: 'inherit', fontSize: 'calc(var(--dsh-content-font-size-secondary, 13px) - 1px)',
+        lineHeight: 'calc(20px + var(--dsh-content-font-delta-secondary, 0px))',
+        fontVariantNumeric: 'tabular-nums', whiteSpace: 'nowrap', cursor: 'pointer',
       }
+    }
+    function dialogStyle() {
+      return {
+        position: 'absolute', zIndex: 1100, right: 0, bottom: 'calc(100% + 8px)',
+        boxSizing: 'border-box', width: 'max-content', minWidth: 260, maxWidth: 'min(440px, calc(100vw - 24px))',
+        padding: 16, borderRadius: 'var(--dsw-radius-lg)', background: 'var(--dsw-specific-menu)',
+        backdropFilter: 'var(--dsw-menu-backdrop-filter)', boxShadow: 'var(--dsw-elevation-prominent)',
+        color: 'var(--dsw-alias-label-secondary)', fontSize: 12, lineHeight: '18px',
+      }
+    }
+    function dialogTitleStyle() {
+      return { display: 'flex', justifyContent: 'space-between', gap: 16, marginBottom: 8, color: 'var(--dsw-alias-label-primary)', fontWeight: 500 }
+    }
+    function dialogRowsStyle() {
+      return { display: 'grid', gridTemplateColumns: 'auto minmax(0, 1fr)', gap: '6px 16px', margin: 0, color: 'var(--dsw-alias-label-tertiary)' }
+    }
+    function money(cents) {
+      if (typeof cents !== 'number' || !Number.isFinite(cents)) return ''
+      return new Intl.NumberFormat(undefined, { style: 'currency', currency: 'USD' }).format(cents / 100)
     }
     function creditColor(remaining) {
       const value = Math.max(0, Math.min(100, remaining))
@@ -337,7 +414,7 @@ window.__ModuleLoader__.load({
     }
     function trackStyle() {
       return {
-        width: 168, height: 6, borderRadius: 999, overflow: 'hidden',
+        width: 42, height: 4, borderRadius: 999, overflow: 'hidden', flex: 'none',
         background: 'var(--dsw-alias-border-l3)',
       }
     }

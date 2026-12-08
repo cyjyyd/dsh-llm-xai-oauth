@@ -47,6 +47,14 @@ export interface PublicAccountStatus {
   usageFetchedAt?: number
   /** Explicit reset instant from the provider; absent means unknown. */
   resetsAt?: number
+  period?: 'weekly' | 'monthly'
+  periodStart?: number
+  prepaidCents?: number
+  monthlyUsedCents?: number
+  monthlyLimitCents?: number
+  onDemandUsedCents?: number
+  onDemandCapCents?: number
+  unifiedBilling?: boolean
   /** Set when credits could not be read but the account is otherwise signed in. */
   usageUnavailable?: boolean
   /** The saved grant was rejected, so the page must start a new authorization. */
@@ -363,6 +371,14 @@ export class AccountSession {
         usedPercent: usage.usedPercent,
         usageFetchedAt: usage.fetchedAt,
         ...usage.resetsAt === undefined ? {} : { resetsAt: usage.resetsAt },
+        ...usage.period === undefined ? {} : { period: usage.period },
+        ...usage.periodStart === undefined ? {} : { periodStart: usage.periodStart },
+        ...usage.prepaidCents === undefined ? {} : { prepaidCents: usage.prepaidCents },
+        ...usage.monthlyUsedCents === undefined ? {} : { monthlyUsedCents: usage.monthlyUsedCents },
+        ...usage.monthlyLimitCents === undefined ? {} : { monthlyLimitCents: usage.monthlyLimitCents },
+        ...usage.onDemandUsedCents === undefined ? {} : { onDemandUsedCents: usage.onDemandUsedCents },
+        ...usage.onDemandCapCents === undefined ? {} : { onDemandCapCents: usage.onDemandCapCents },
+        ...usage.unifiedBilling === undefined ? {} : { unifiedBilling: usage.unifiedBilling },
         ...usage.plan === null ? {} : { plan: usage.plan },
       },
       ...this.usageFailure ? { usageUnavailable: true } : {},

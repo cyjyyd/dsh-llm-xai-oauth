@@ -1183,6 +1183,21 @@ test('credit reset time comes from the current period end', () => {
     now,
   )
   assert.equal(parsed.snapshot.resetsAt, Date.parse(currentEnd))
+  assert.equal(parsed.snapshot.period, 'weekly')
+  const detailed = snapshotFromPayloads({
+    config: {
+      creditUsagePercent: 20,
+      prepaidBalance: { val: 1250 },
+      onDemandUsed: { val: 80 },
+      onDemandCap: { val: 500 },
+      isUnifiedBillingUser: true,
+    },
+    subscription_tier: 'SuperGrok',
+  }, null, now)
+  assert.equal(detailed.snapshot.prepaidCents, 1250)
+  assert.equal(detailed.snapshot.onDemandUsedCents, 80)
+  assert.equal(detailed.snapshot.unifiedBilling, true)
+  assert.equal(detailed.snapshot.plan, 'SuperGrok')
   assert.equal(resetAtFromPayload({ config: { billingPeriodEnd: '2027-01-01T00:00:00.000Z' } }, now), Date.parse('2027-01-01T00:00:00.000Z'))
   assert.equal(resetAtFromPayload({ config: { creditUsagePercent: 20, saved_at: currentEnd } }, now), undefined)
 })

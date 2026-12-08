@@ -12,8 +12,21 @@ export interface CreditSnapshot {
   /** Percent already consumed, as the billing endpoint reports it. */
   usedPercent: number
   plan: string | null
-  /** Explicit credit reset instant, never estimated from the read time. */
+  /** Weekly or monthly when the provider names the current period. */
+  period?: 'weekly' | 'monthly'
+  /** Explicit current-period boundaries, never estimated from the read time. */
+  periodStart?: number
   resetsAt?: number
+  /** Prepaid wallet in cents. */
+  prepaidCents?: number
+  /** Legacy monthly counters, present only when no current period replaces them. */
+  monthlyUsedCents?: number
+  monthlyLimitCents?: number
+  /** On-demand spending counters, in cents. */
+  onDemandUsedCents?: number
+  onDemandCapCents?: number
+  /** Whether this account uses the unified billing surface. */
+  unifiedBilling?: boolean
   /** When this snapshot was read, milliseconds since the epoch. */
   fetchedAt: number
 }
@@ -87,10 +100,56 @@ export function resetAtFromPayload(payload: unknown, now = Date.now()): number |
 }
 
 function futureInstant(value: unknown, now: number): number | undefined {
+  const parsed = instant(value)
+  return parsed !== undefined && parsed > now ? parsed : undefined
+}
+
+/** A provider timestamp. Numbers below one trillion are seconds; strings are ISO dates. */
+function instant(value: unknown): number | undefined {
   const parsed = typeof value === 'number'
     ? value > 1_000_000_000_000 ? value : value * 1000
     : typeof value === 'string' ? Date.parse(value) : Number.NaN
-  return Number.isFinite(parsed) && parsed > now ? parsed : undefined
+  return Number.isFinite(parsed) ? parsed : undefined
+}
+
+function cents(value: unknown): number | undefined {
+  const raw = value !== null && typeof value === 'object' ? (value as { val?: unknown }).val : value
+  if (raw === undefined && value !== null && typeof value === 'object') return 0
+  if (typeof raw === 'number' && Number.isInteger(raw) && raw >= 0) return raw
+  if (typeof raw === 'string' && /^\d+$/u.test(raw)) return Number(raw)
+  return undefined
+}
+
+function billingDetails(payload: unknown, now: number): Pick<CreditSnapshot, 'period' | 'periodStart' | 'resetsAt' | 'prepaidCents' | 'monthlyUsedCents' | 'monthlyLimitCents' | 'onDemandUsedCents' | 'onDemandCapCents' | 'unifiedBilling'> {
+  if (payload === null || typeof payload !== 'object') return {}
+  const configValue = (payload as { config?: unknown }).config
+  if (configValue === null || typeof configValue !== 'object') return {}
+  const config = configValue as Record<string, unknown>
+  const current = config.currentPeriod ?? config.current_period
+  const period = current !== null && typeof current === 'object' ? current as Record<string, unknown> : undefined
+  const kind = typeof period?.type === 'string'
+    ? period.type.endsWith('WEEKLY') ? 'weekly' as const : period.type.endsWith('MONTHLY') ? 'monthly' as const : undefined
+    : undefined
+  const start = instant(period?.start ?? (period === undefined ? config.billingPeriodStart ?? config.billing_period_start : undefined))
+  const end = instant(period?.end ?? (period === undefined ? config.billingPeriodEnd ?? config.billing_period_end : undefined))
+  const legacy = period === undefined
+  return {
+    ...kind === undefined ? {} : { period: kind },
+    ...start === undefined ? {} : { periodStart: start },
+    ...end === undefined || end <= now ? {} : { resetsAt: end },
+    ...cents(config.prepaidBalance ?? config.prepaid_balance) === undefined ? {} : { prepaidCents: cents(config.prepaidBalance ?? config.prepaid_balance) },
+    ...!legacy || cents(config.used) === undefined ? {} : { monthlyUsedCents: cents(config.used) },
+    ...!legacy || cents(config.monthlyLimit ?? config.monthly_limit) === undefined ? {} : { monthlyLimitCents: cents(config.monthlyLimit ?? config.monthly_limit) },
+    ...cents(config.onDemandUsed ?? config.on_demand_used) === undefined ? {} : { onDemandUsedCents: cents(config.onDemandUsed ?? config.on_demand_used) },
+    ...cents(config.onDemandCap ?? config.on_demand_cap) === undefined ? {} : { onDemandCapCents: cents(config.onDemandCap ?? config.on_demand_cap) },
+    ...typeof config.isUnifiedBillingUser === 'boolean' ? { unifiedBilling: config.isUnifiedBillingUser } : typeof config.is_unified_billing_user === 'boolean' ? { unifiedBilling: config.is_unified_billing_user } : {},
+  }
+}
+
+function planFromBilling(payload: unknown): string | null {
+  if (payload === null || typeof payload !== 'object') return null
+  const record = payload as Record<string, unknown>
+  return stringField(record, 'subscription_tier') ?? stringField(record, 'subscriptionTier') ?? null
 }
 
 export function planFromUser(payload: unknown): string | null {
@@ -139,10 +198,8 @@ export function snapshotFromPayloads(
     snapshot: {
       remainingPercent: remaining,
       usedPercent: Math.round(Math.min(100, Math.max(0, used)) * 10) / 10,
-      plan: planFromUser(user),
-      ...resetAtFromPayload(billing, now) === undefined && resetAtFromPayload(user, now) === undefined
-        ? {}
-        : { resetsAt: resetAtFromPayload(billing, now) ?? resetAtFromPayload(user, now) },
+      plan: planFromUser(user) ?? planFromBilling(billing),
+      ...billingDetails(billing, now),
       fetchedAt: now,
     },
   }
