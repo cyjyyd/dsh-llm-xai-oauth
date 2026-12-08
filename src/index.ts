@@ -41,7 +41,7 @@ import {
 import type { XaiReasoningEffort } from './serialize.js'
 import { fetch as undiciFetch } from 'undici'
 
-export { XaiAdapter, catalogModelFromListing, mergeXaiCatalog } from './adapter.js'
+export { XaiAdapter, catalogModelFromListing, explicitResetAtMs, mergeXaiCatalog, providerRetryAfterMs } from './adapter.js'
 export type { XaiAdapterOptions, XaiCatalogModel, XaiConnectionOptions } from './adapter.js'
 export {
   estimateRequestTokens,

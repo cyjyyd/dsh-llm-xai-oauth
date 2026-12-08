@@ -112,7 +112,7 @@ test('resolveAdapterOptions advertises a Grok CLI version the chat proxy accepts
   assert.equal(options.defaults.reasoningEffort, 'high')
 })
 
-import { catalogModelFromListing, mergeXaiCatalog, httpErrorCode, XaiAdapter } from '../lib/adapter.js'
+import { catalogModelFromListing, explicitResetAtMs, mergeXaiCatalog, httpErrorCode, providerRetryAfterMs, XaiAdapter } from '../lib/adapter.js'
 import { explicitSearchPaths, searchLocalTokens } from '../lib/discover.js'
 import { bootstrapXaiOAuth } from '../lib/bootstrap.js'
 import { applyDshDefaultModel, upsertDefaultModelSection, settingsHasDefaultModel } from '../lib/dsh-defaults.js'
@@ -444,6 +444,16 @@ test('planRequestBudget overflows a full chat, clamps compaction, and leaves roo
     requestedMax: 64_000,
     minRemaining: 16,
   }), { overflow: false })
+})
+
+test('a 429 reset is used only when the provider names an instant', () => {
+  const now = 1_700_000_000_000
+  assert.equal(providerRetryAfterMs('5', now), 5_000)
+  assert.equal(explicitResetAtMs({ error: { reset_at: now + 60_000 } }, now), now + 60_000)
+  assert.equal(explicitResetAtMs({ error: { resetAt: '2023-11-14T22:14:20.000Z' } }, now), Date.parse('2023-11-14T22:14:20.000Z'))
+  assert.equal(explicitResetAtMs({ error: { retry_after: 5 } }, now), undefined)
+  assert.equal(explicitResetAtMs({ error: { message: 'rate limit exceeded' } }, now), undefined)
+  assert.equal(httpErrorCode(429, { message: 'rate limit exceeded' }), 'RATE_LIMIT')
 })
 
 test('httpErrorCode maps token-named HTTP 400 to CONTEXT_WINDOW_EXCEEDED', () => {

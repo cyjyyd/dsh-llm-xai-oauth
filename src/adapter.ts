@@ -213,14 +213,47 @@ function collectImageRefs(blocks: readonly ContentBlock[], refs: Map<string, Ima
   }
 }
 
-function providerRetryAfterMs(value: string | null): number | undefined {
+export function providerRetryAfterMs(value: string | null, now = Date.now()): number | undefined {
   if (value === null) return undefined
   if (/^\d+$/.test(value)) {
     const delay = Number(value) * 1_000
     return Number.isFinite(delay) && delay > 0 ? delay : undefined
   }
-  const delay = Date.parse(value) - Date.now()
+  const delay = Date.parse(value) - now
   return Number.isFinite(delay) && delay > 0 ? delay : undefined
+}
+
+/**
+ * A reset instant the provider explicitly names. Relative delays and ambiguous
+ * numbers are rejected so a 429 without a real window is not guessed.
+ */
+export function explicitResetAtMs(payload: unknown, now = Date.now()): number | undefined {
+  const values = resetCandidates(payload)
+  for (const value of values) {
+    if (typeof value === 'number' && Number.isFinite(value) && value > 1_000_000_000_000 && value > now) return value
+    if (typeof value === 'string') {
+      const parsed = Date.parse(value)
+      if (Number.isFinite(parsed) && parsed > now) return parsed
+    }
+  }
+  return undefined
+}
+
+function resetCandidates(value: unknown, depth = 0): unknown[] {
+  if (depth > 4 || value === null || typeof value !== 'object') return []
+  const found: unknown[] = []
+  for (const [key, nested] of Object.entries(value as Record<string, unknown>)) {
+    if (/reset|retry/u.test(key)) found.push(nested)
+    found.push(...resetCandidates(nested, depth + 1))
+  }
+  return found
+}
+
+function resetDelayMs(error: WireError['error'] | undefined): number | undefined {
+  const resetAt = explicitResetAtMs(error)
+  if (resetAt === undefined) return undefined
+  const delay = resetAt - Date.now()
+  return delay > 0 ? delay : undefined
 }
 
 function requestId(headers: Headers): ReturnType<typeof ProviderRequestId> | undefined {
@@ -553,6 +586,7 @@ export class XaiAdapter extends LlmAdapter {
         // Keep the HTTP status as the failure identity.
       }
       const delay = providerRetryAfterMs(response.headers.get('retry-after'))
+        ?? resetDelayMs(providerError)
       const id = requestId(response.headers)
       throw new LlmError(message, httpErrorCode(response.status, providerError), {
         status: response.status,
