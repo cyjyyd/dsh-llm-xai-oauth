@@ -18,7 +18,7 @@
  */
 import { createHash, randomUUID } from 'node:crypto'
 import { AsyncLocalStorage } from 'node:async_hooks'
-import { readFileSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { link, mkdir, readFile, rename, rm, unlink, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -681,6 +681,12 @@ async function withStoreLock<T>(
       if (await createLockFile(lockPath, owner)) break
       const current = await readLockOwner(lockPath)
       if (current === undefined) {
+        // The file can disappear between the failed create and this read when
+        // its owner releases it; that is a release, not an unreadable lock.
+        if (!existsSync(lockPath)) {
+          await sleep(STORE_LOCK_POLL_MS, signal)
+          continue
+        }
         // Never written by this version, so its ownership is unknown. Do not
         // guess from the clock: report it and leave the file alone.
         throw new Error(

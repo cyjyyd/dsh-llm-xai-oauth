@@ -431,16 +431,24 @@ test('R5-03 a verified account refused later is not signed in, and is not re-pro
   }
 })
 
-test('R5-03 a refusal after rotation keeps the new grant and drops the old verified claim', { timeout: 20_000 }, async () => {
+test('R5-03/R5.1 a refusal after rotation keeps the new grant and is not re-probed', { timeout: 20_000 }, async () => {
   const home = await mkdtemp(join(tmpdir(), 'r5-rotate-deny-'))
   let phase = 'ok'
+  let billingRequests = 0
+  let tokenRequests = 0
   const { server, base } = await listen((request, body, response) => {
     if (request.url.startsWith('/billing')) {
+      billingRequests += 1
+      const authorization = String(request.headers.authorization ?? '')
       if (phase === 'ok') return json(response, 200, { config: { creditUsagePercent: 20 } })
+      if (authorization.includes('fresh-access')) {
+        return json(response, 200, { config: { creditUsagePercent: 10 } })
+      }
       return json(response, 401, { error: 'invalid_token' })
     }
     if (request.url.startsWith('/user')) return json(response, 200, {})
     if (body.includes('grant_type=refresh_token')) {
+      tokenRequests += 1
       return json(response, 200, { access_token: 'rotated-access', refresh_token: 'rotated-refresh', expires_in: 3600 })
     }
     json(response, 400, { error: 'unexpected' })
@@ -457,12 +465,30 @@ test('R5-03 a refusal after rotation keeps the new grant and drops the old verif
     const stored = await readTokens(config.authFile)
     assert.equal(stored.access_token, 'rotated-access', 'the rotated grant must be preserved')
     assert.equal(existsSync(join(home, 'rejected-tokens.json')), false)
+    const afterDenial = { billing: billingRequests, token: tokenRequests }
+    // The denied rotated generation must not be probed again by ordinary polls,
+    // including a refresh-requesting poll.
+    for (let poll = 0; poll < 2; poll += 1) {
+      const repeated = await session.status(false)
+      assert.notEqual(repeated.phase, 'signed-in')
+    }
+    const forcedPoll = await session.status(true)
+    assert.notEqual(forcedPoll.phase, 'signed-in')
+    assert.equal(billingRequests, afterDenial.billing, 'a denied generation was re-probed')
+    assert.equal(tokenRequests, afterDenial.token, 'a denied generation triggered another refresh')
+    // A genuinely new generation is still eligible for verification.
+    await writeFile(config.authFile, JSON.stringify({
+      access_token: 'fresh-access', refresh_token: 'fresh-refresh', expires_at: Date.now() + 3_600_000,
+    }))
+    const fresh = await session.status(false)
+    assert.equal(fresh.phase, 'signed-in')
+    assert.equal(fresh.remainingPercent, 90)
+    assert.equal(billingRequests, afterDenial.billing + 1)
   } finally {
     await closeServer(server)
     await rm(home, { recursive: true, force: true })
   }
 })
-
 test('R5-03 a permanent retirement is published immediately and after the store is gone', { timeout: 20_000 }, async () => {
   const home = await mkdtemp(join(tmpdir(), 'r5-retire-publish-'))
   let phase = 'ok'
@@ -586,6 +612,87 @@ test('R5-03 an access-only bootstrap refusal keeps the grant and requires author
     assert.equal(applied, 0)
     assert.equal((await readTokens(config.authFile)).access_token, 'access-only')
     assert.equal(existsSync(join(home, 'rejected-tokens.json')), false)
+  } finally {
+    await closeServer(server)
+    await rm(home, { recursive: true, force: true })
+  }
+})
+
+test('R5.1 a refresh that returns the same access token does not clear the refusal', { timeout: 20_000 }, async () => {
+  const home = await mkdtemp(join(tmpdir(), 'r51-same-token-deny-'))
+  let mode = 'ok'
+  let billingRequests = 0
+  let tokenRequests = 0
+  const { server, base } = await listen((request, body, response) => {
+    if (request.url.startsWith('/billing')) {
+      billingRequests += 1
+      if (mode === 'ok') return json(response, 200, { config: { creditUsagePercent: 20 } })
+      return json(response, 401, { error: 'invalid_token' })
+    }
+    if (request.url.startsWith('/user')) return json(response, 200, {})
+    if (body.includes('grant_type=refresh_token')) {
+      tokenRequests += 1
+      // The authorization server may keep the access string and rotate only the
+      // expiry and refresh token; that is not proof the refusal went away.
+      return json(response, 200, { access_token: 'same-access', refresh_token: 'same-refresh-2', expires_in: 3600 })
+    }
+    json(response, 400, { error: 'unexpected' })
+  })
+  try {
+    const config = configFor(home, base)
+    await writeFile(config.authFile, JSON.stringify({
+      access_token: 'same-access', refresh_token: 'same-refresh', expires_at: Date.now() + 3_600_000,
+    }))
+    const session = await verifiedSession(config, base)
+    mode = 'deny'
+    const denied = await session.refreshUsage(true)
+    assert.notEqual(denied.phase, 'signed-in')
+    assert.equal(denied.usageUnavailable, true)
+    assert.equal(tokenRequests, 1)
+    // verify, the refused read, then the retried-and-refused read\n    assert.equal(billingRequests, 3, 'the resource must be retried once after the refresh')
+    const stored = await readTokens(config.authFile)
+    assert.equal(stored.access_token, 'same-access')
+    assert.equal(existsSync(join(home, 'rejected-tokens.json')), false)
+    const repeated = await session.status(false)
+    assert.notEqual(repeated.phase, 'signed-in')
+    assert.equal(billingRequests, 3, 'a refused generation must not be re-probed on every poll')
+    assert.equal(tokenRequests, 1)
+  } finally {
+    await closeServer(server)
+    await rm(home, { recursive: true, force: true })
+  }
+})
+
+test('R5.1 a same-token refresh retries the resource and stays verified', { timeout: 20_000 }, async () => {
+  const home = await mkdtemp(join(tmpdir(), 'r51-same-token-retry-'))
+  let billingRequests = 0
+  let tokenRequests = 0
+  const { server, base } = await listen((request, body, response) => {
+    if (request.url.startsWith('/billing')) {
+      billingRequests += 1
+      // #1 verifies, #2 is the explicit refusal, #3 is the retry after refresh.
+      if (billingRequests === 2) return json(response, 401, { error: 'invalid_token' })
+      return json(response, 200, { config: { creditUsagePercent: 20 } })
+    }
+    if (request.url.startsWith('/user')) return json(response, 200, {})
+    if (body.includes('grant_type=refresh_token')) {
+      tokenRequests += 1
+      return json(response, 200, { access_token: 'same-access', refresh_token: 'same-refresh-2', expires_in: 3600 })
+    }
+    json(response, 400, { error: 'unexpected' })
+  })
+  try {
+    const config = configFor(home, base)
+    await writeFile(config.authFile, JSON.stringify({
+      access_token: 'same-access', refresh_token: 'same-refresh', expires_at: Date.now() + 3_600_000,
+    }))
+    const session = await verifiedSession(config, base)
+    const status = await session.refreshUsage(true)
+    assert.equal(status.phase, 'signed-in')
+    assert.equal(status.remainingPercent, 80)
+    assert.equal(status.usageUnavailable, undefined)
+    assert.equal(tokenRequests, 1, 'exactly one refresh, no retry loop')
+    assert.equal(billingRequests, 3, 'the retry must actually read the resource again')
   } finally {
     await closeServer(server)
     await rm(home, { recursive: true, force: true })
