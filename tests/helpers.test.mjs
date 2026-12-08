@@ -1174,17 +1174,17 @@ test('a rejected grant is never re-adopted from a local token file', async () =>
   assert.equal(marker.includes('dead-refresh-token'), false)
 })
 
-test('credit reset time is explicit and never estimated', () => {
-  const now = 1_700_000_000_000
+test('credit reset time comes from the current period end', () => {
+  const now = Date.parse('2026-12-08T06:00:00.000Z')
+  const currentEnd = '2026-12-16T06:33:00.000Z'
   const parsed = snapshotFromPayloads(
-    { config: { creditUsagePercent: 20, reset_at: '2023-11-15T00:00:00.000Z' } },
-    { subscription: { plan: 'SuperGrok' } },
+    { config: { creditUsagePercent: 20, currentPeriod: { type: 'USAGE_PERIOD_TYPE_WEEKLY', start: '2026-12-09T06:33:00.000Z', end: currentEnd }, billingPeriodEnd: '2027-01-01T00:00:00.000Z' } },
+    null,
     now,
   )
-  assert.equal(parsed.snapshot.resetsAt, Date.parse('2023-11-15T00:00:00.000Z'))
-  assert.equal(snapshotFromPayloads({ config: { creditUsagePercent: 20 } }, null, now).snapshot.resetsAt, undefined)
-  assert.equal(resetAtFromPayload({ retry_after: 30 }, now), undefined)
-  assert.equal(resetAtFromPayload({ saved_at: '2023-11-15T00:00:00.000Z' }, now), undefined)
+  assert.equal(parsed.snapshot.resetsAt, Date.parse(currentEnd))
+  assert.equal(resetAtFromPayload({ config: { billingPeriodEnd: '2027-01-01T00:00:00.000Z' } }, now), Date.parse('2027-01-01T00:00:00.000Z'))
+  assert.equal(resetAtFromPayload({ config: { creditUsagePercent: 20, saved_at: currentEnd } }, now), undefined)
 })
 
 test('account issues keep a temporary failure signed in and name exhaustion', () => {

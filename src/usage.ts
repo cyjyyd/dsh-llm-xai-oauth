@@ -69,26 +69,28 @@ export function usedPercentFromBilling(payload: unknown): number | null {
   return typeof used === 'number' && Number.isFinite(used) ? used : null
 }
 
-/** A future credit reset instant explicitly named by the billing payload. */
+/**
+ * Credit reset from the official credits payload.
+ * `config.currentPeriod.end` is the live period end. The deprecated
+ * `config.billingPeriodEnd` is only used when the live period is absent.
+ */
 export function resetAtFromPayload(payload: unknown, now = Date.now()): number | undefined {
-  const values = namedValues(payload, /^(?:credit|usage|quota)?_?reset(?:_at|At|Time)?$/u)
-  for (const value of values) {
-    const parsed = typeof value === 'number'
-      ? value > 1_000_000_000_000 ? value : value * 1000
-      : typeof value === 'string' ? Date.parse(value) : Number.NaN
-    if (Number.isFinite(parsed) && parsed > now) return parsed
-  }
-  return undefined
+  if (payload === null || typeof payload !== 'object') return undefined
+  const config = (payload as { config?: unknown }).config
+  if (config === null || typeof config !== 'object') return undefined
+  const record = config as Record<string, unknown>
+  const period = record.currentPeriod ?? record.current_period
+  const periodEnd = period !== null && typeof period === 'object'
+    ? (period as { end?: unknown }).end
+    : undefined
+  return futureInstant(periodEnd, now) ?? futureInstant(record.billingPeriodEnd ?? record.billing_period_end, now)
 }
 
-function namedValues(value: unknown, pattern: RegExp, depth = 0): unknown[] {
-  if (depth > 4 || value === null || typeof value !== 'object') return []
-  const found: unknown[] = []
-  for (const [key, nested] of Object.entries(value as Record<string, unknown>)) {
-    if (pattern.test(key)) found.push(nested)
-    found.push(...namedValues(nested, pattern, depth + 1))
-  }
-  return found
+function futureInstant(value: unknown, now: number): number | undefined {
+  const parsed = typeof value === 'number'
+    ? value > 1_000_000_000_000 ? value : value * 1000
+    : typeof value === 'string' ? Date.parse(value) : Number.NaN
+  return Number.isFinite(parsed) && parsed > now ? parsed : undefined
 }
 
 export function planFromUser(payload: unknown): string | null {
