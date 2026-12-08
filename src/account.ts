@@ -22,12 +22,13 @@ import {
   proxyDispatcher,
   startDeviceAuth,
 } from './oauth.js'
+import { tokenFreshness } from './oauth.js'
 import type { DeviceCode, OAuthConfig, StoredTokens } from './oauth.js'
 import { billingUrl, classifyAccountIssue, snapshotFromPayloads, userUrl } from './usage.js'
 import type { AccountIssue } from './usage.js'
 import type { CreditSnapshot } from './usage.js'
 
-export type AccountPhase = 'signed-out' | 'waiting' | 'signed-in' | 'error'
+export type AccountPhase = 'signed-out' | 'unverified' | 'waiting' | 'signed-in' | 'error'
 
 /** Everything the page is allowed to render. */
 export interface PublicAccountStatus {
@@ -174,9 +175,11 @@ export class AccountSession {
   private pending: PendingGrant | undefined
   private failure: string | undefined
   private usage: CreditSnapshot | undefined
+  private usageToken = ''
   private usageAt = 0
   private usageFailure = false
   private signedIn = false
+  private unverified = false
   private reauthorizationRequired = false
   private issue: AccountIssue | undefined
   private plan: string | undefined
@@ -234,13 +237,15 @@ export class AccountSession {
     if (!this.signedIn) return this.view()
     if (!force && this.usage !== undefined && Date.now() - this.usageAt < USAGE_FRESH_MS) return this.view()
     try {
-      const snapshot = await this.readCreditsWithRefresh()
+      const stored = await this.reader.loadTokens(this.config)
+      const snapshot = await this.readCreditsWithRefresh(stored)
       this.usageAt = Date.now()
       if (snapshot === null) {
         this.usageFailure = true
         this.issue = 'temporary-unavailable'
       } else {
         this.usage = snapshot
+        this.usageToken = stored?.accessToken ?? ''
         this.usageFailure = false
         this.issue = snapshot.remainingPercent <= 0
           ? 'quota-exhausted'
@@ -268,7 +273,7 @@ export class AccountSession {
    * when that refresh is itself rejected, which is the state a token left by
    * an older version reaches and cannot recover from.
    */
-  private async readCreditsWithRefresh(): Promise<CreditSnapshot | null> {
+  private async readCreditsWithRefresh(stored: StoredTokens | null): Promise<CreditSnapshot | null> {
     const connection = this.connection()
     const read = async (token: string): Promise<CreditSnapshot | null> => await this.reader.readCredits(
       connection.baseURL,
@@ -277,6 +282,10 @@ export class AccountSession {
       connection.clientMode,
     )
     const token = await this.reader.accessToken(this.config)
+    if (stored !== null && this.usageToken !== '' && this.usageToken !== stored.accessToken) {
+      this.usage = undefined
+      this.usageFailure = false
+    }
     try {
       return await read(token)
     } catch (error) {
@@ -324,7 +333,8 @@ export class AccountSession {
   private async refreshPresence(): Promise<void> {
     try {
       const tokens = await this.reader.loadTokens(this.config)
-      this.signedIn = tokens !== null
+      this.signedIn = tokens !== null && tokenFreshness(tokens) === 'usable'
+      this.unverified = tokens !== null && !this.signedIn
       if (tokens === null) this.reauthorizationRequired = false
     } catch {
       this.signedIn = false
@@ -346,7 +356,7 @@ export class AccountSession {
   private view(): PublicAccountStatus {
     const usage = this.usage
     const base: PublicAccountStatus = {
-      phase: 'signed-out',
+      phase: this.unverified ? 'unverified' : 'signed-out',
       ...this.plan === undefined ? {} : { plan: this.plan },
       ...usage === undefined ? {} : {
         remainingPercent: usage.remainingPercent,

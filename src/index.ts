@@ -41,6 +41,13 @@ import {
 import type { XaiReasoningEffort } from './serialize.js'
 import { fetch as undiciFetch } from 'undici'
 
+function credentialFailureCode(error: unknown): 'MISSING_CREDENTIAL' | 'AUTH' | 'SERVER' {
+  const message = error instanceof Error ? error.message : String(error)
+  if (/no refresh_token|expired or unverified|not configured|re-run/u.test(message)) return 'MISSING_CREDENTIAL'
+  if (/\b(?:503|502|504|429|ECONN|ETIMED|fetch failed|network)\b/iu.test(message)) return 'SERVER'
+  return 'AUTH'
+}
+
 export { XaiAdapter, catalogModelFromListing, explicitResetAtMs, mergeXaiCatalog, providerRetryAfterMs } from './adapter.js'
 export type { XaiAdapterOptions, XaiCatalogModel, XaiConnectionOptions } from './adapter.js'
 export {
@@ -61,6 +68,7 @@ export {
   refreshAccessTokenAfterUnauthorized,
   refreshGrantRejected,
   refreshStoredTokens,
+  tokenFreshness,
   tokenNeedsRefresh,
   tokenWasRejected,
   rememberRejectedTokens,
@@ -293,7 +301,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
     } catch (error) {
       throw new LlmError(
         error instanceof Error ? error.message : 'xAI OAuth token is unavailable',
-        'MISSING_CREDENTIAL',
+        credentialFailureCode(error),
         { cause: error },
       )
     }
@@ -306,7 +314,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
     } catch (error) {
       throw new LlmError(
         error instanceof Error ? error.message : 'xAI OAuth token refresh failed',
-        'MISSING_CREDENTIAL',
+        credentialFailureCode(error),
         { cause: error },
       )
     }

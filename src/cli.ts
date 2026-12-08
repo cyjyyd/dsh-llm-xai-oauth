@@ -15,6 +15,7 @@ import {
   REFRESH_DAEMON_POLL_MS,
   REFRESH_SKEW_MS,
   refreshStoredTokens,
+  tokenFreshness,
   tokenNeedsRefresh,
 } from './oauth.js'
 import type { OAuthConfig, StoredTokens } from './oauth.js'
@@ -112,10 +113,15 @@ async function runRefresh(force: boolean): Promise<number> {
     process.stderr.write(`${missingHint()}\n`)
     return 1
   }
-  if (!force && !tokenNeedsRefresh(before)) {
+  const freshness = tokenFreshness(before)
+  if (!force && freshness === 'usable') {
     process.stdout.write(`Token still valid (${formatExpiry(before)}); nothing to do.\n`)
     process.stdout.write('Pass --force to refresh anyway.\n')
     return 0
+  }
+  if (!force && freshness !== 'refresh-due') {
+    process.stderr.write(`Token is ${freshness}; run \`dsh-llm-xai-oauth login --force\`.\n`)
+    return 2
   }
   const next = await refreshStoredTokens(config, { force })
   process.stdout.write(`Refreshed. ${formatExpiry(next)} (${config.authFile})\n`)

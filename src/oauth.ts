@@ -177,10 +177,9 @@ export async function discardAuthFile(path: string): Promise<void> {
 
 export async function discardRejectedTokens(config: OAuthConfig, rejected?: StoredTokens): Promise<void> {
   if (rejected !== undefined) await rememberRejectedTokens(config, rejected)
-  await Promise.all([
-    discardAuthFile(config.authFile),
-    discardAuthFile(config.grokCliAuthFile),
-  ])
+  // The Grok CLI file belongs to another program. Remember the rejected digest,
+  // but never delete that external credential.
+  await discardAuthFile(config.authFile)
 }
 
 export async function loadStoredTokens(config: OAuthConfig): Promise<StoredTokens | null> {
@@ -211,7 +210,9 @@ export async function saveTokens(
   const record = {
     access_token: tokenResponse.access_token,
     refresh_token: tokenResponse.refresh_token ?? previousRefreshToken ?? null,
-    expires_at: Date.now() + (tokenResponse.expires_in ?? DEFAULT_TOKEN_LIFETIME_SECONDS) * 1000,
+    ...tokenResponse.expires_in === undefined ? {} : {
+      expires_at: Date.now() + tokenResponse.expires_in * 1000,
+    },
     saved_at: new Date().toISOString(),
   }
   await writeFile(config.authFile, `${JSON.stringify(record, null, 2)}\n`, { mode: 0o600 })
@@ -326,12 +327,18 @@ export function missingTokenError(): Error {
   )
 }
 
+export type TokenFreshness = 'usable' | 'refresh-due' | 'unverified' | 'expired-unrefreshable'
+
+/** Refresh need and refresh ability are separate: an expired token without a grant cannot be reused. */
+export function tokenFreshness(tokens: StoredTokens, now = Date.now(), skewMs = REFRESH_SKEW_MS): TokenFreshness {
+  const due = tokens.expiresAt === null || tokens.expiresAt - now < skewMs
+  if (!due) return 'usable'
+  if (tokens.refreshToken === null) return tokens.expiresAt === null ? 'unverified' : 'expired-unrefreshable'
+  return 'refresh-due'
+}
+
 export function tokenNeedsRefresh(tokens: StoredTokens, now = Date.now(), skewMs = REFRESH_SKEW_MS): boolean {
-  if (tokens.refreshToken === null) return false
-  // An old file may not record expiry. Verify it once through refresh instead
-  // of treating the unknown lifetime as still valid.
-  if (tokens.expiresAt === null) return true
-  return tokens.expiresAt - now < skewMs
+  return tokenFreshness(tokens, now, skewMs) === 'refresh-due'
 }
 
 function refreshLockFile(config: OAuthConfig): string {
@@ -387,7 +394,10 @@ export async function refreshStoredTokens(
       return refreshTokens(config, current.refreshToken, current.clientId, options.signal)
     })
       .catch(async (error: unknown) => {
-        if (refreshGrantRejected(error)) await discardRejectedTokens(config, tokens)
+        const current = await loadStoredTokens(config).catch(() => null)
+        if (current !== null && refreshGrantRejected(error) && current.refreshToken === tokens.refreshToken) {
+          await discardRejectedTokens(config, current)
+        }
         throw error
       })
       .finally(() => { inflightRefresh = undefined })
@@ -398,8 +408,10 @@ export async function refreshStoredTokens(
 export async function getAccessToken(config: OAuthConfig, signal?: AbortSignal): Promise<string> {
   const tokens = await loadStoredTokens(config)
   if (tokens === null) throw missingTokenError()
-  if (tokenNeedsRefresh(tokens)) {
-    return (await refreshStoredTokens(config, { signal })).accessToken
+  const freshness = tokenFreshness(tokens)
+  if (freshness === 'refresh-due') return (await refreshStoredTokens(config, { signal })).accessToken
+  if (freshness !== 'usable') {
+    throw new Error('xAI OAuth access token is expired or unverified and has no refresh token; re-run `dsh-llm-xai-oauth login --force`.')
   }
   return tokens.accessToken
 }
