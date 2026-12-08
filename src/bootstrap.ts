@@ -6,8 +6,9 @@
 import type { Context } from '@deepseek-ai/cordis'
 import { canPromptLogin, loginDisabledByEnv, loginPrefersVisual, runDeviceLogin } from './login-flow.js'
 import { runVisualDeviceLogin } from './onboarding.js'
-import { loadStoredTokens, refreshStoredTokens, tokenFreshness } from './oauth.js'
+import { DEFAULT_CLIENT_MODE, DEFAULT_CLIENT_VERSION, DEFAULT_UPSTREAM_BASE, loadStoredTokens, refreshStoredTokens, tokenFreshness } from './oauth.js'
 import { isPermanentRefreshRejection } from './errors.js'
+import { CreditUnauthorized, readCreditSnapshot } from './account.js'
 import { homedir } from 'node:os'
 import type { OAuthConfig, StoredTokens } from './oauth.js'
 
@@ -40,6 +41,8 @@ export interface BootstrapOptions {
    * A thrown error means "no evidence"; a permanent rejection means "new login".
    */
   verify?: (tokens: StoredTokens) => Promise<void>
+  /** Endpoint used by the default access-only check (defaults to the plugin's). */
+  upstreamBase?: string
 }
 
 function loggerOf(ctx: Context | undefined): { info: (message: string) => void; warn: (message: unknown) => void } {
@@ -97,7 +100,22 @@ export async function bootstrapXaiOAuth(
     } else {
       // Local freshness (`usable`) is not server evidence. One bounded check is
       // required before this machine may reuse the grant or switch defaults.
-      const verify = options.verify ?? (async () => { await refreshStoredTokens(config, { force: true }) })
+      const verify = options.verify ?? (async (candidate: StoredTokens) => {
+        if (candidate.refreshToken !== null) {
+          await refreshStoredTokens(config, { force: true })
+          return
+        }
+        // An access-only grant cannot be refreshed. Prove it with one bounded
+        // authenticated read instead of treating the missing grant as a
+        // network failure, which would reject a perfectly valid token.
+        const snapshot = await readCreditSnapshot(
+          options.upstreamBase ?? DEFAULT_UPSTREAM_BASE,
+          candidate.accessToken,
+          DEFAULT_CLIENT_VERSION,
+          DEFAULT_CLIENT_MODE,
+        )
+        if (snapshot === null) throw new Error('the xAI endpoint did not confirm the saved access token')
+      })
       try {
         await verify(tokens)
         verified = true
@@ -108,6 +126,19 @@ export async function bootstrapXaiOAuth(
         if (isPermanentRefreshRejection(error)) {
           tokens = null
           log.warn('llm-xai-oauth: the saved SuperGrok login can no longer be refreshed; starting a new sign-in')
+        } else if (error instanceof CreditUnauthorized) {
+          // An explicit refusal is not a network failure: the grant is kept but
+          // the caller must report that a new authorization is required.
+          log.warn('llm-xai-oauth: the saved SuperGrok token was refused; a new authorization is required')
+          return {
+            tokens,
+            searched: true,
+            loggedIn: false,
+            dsh: 'skipped',
+            verified: false,
+            needsAuthorization: true,
+            reason: 'the saved SuperGrok token was refused; run login --force to authorize again',
+          }
         } else {
           log.warn('llm-xai-oauth: could not verify the saved SuperGrok token; keeping it for the next attempt')
           log.warn(error)

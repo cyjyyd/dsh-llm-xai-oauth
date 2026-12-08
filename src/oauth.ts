@@ -644,54 +644,22 @@ function localGateFor(key: string): LocalGate {
 
 
 /**
- * Recover a lock whose owner is provably dead.
- *
- * The lock is renamed to a private trash name *before* its content is trusted,
- * so the decision and the removal apply to exactly one file: whatever was
- * renamed is inspected afterwards. A file carrying any other token is put back
- * (never deleted), so a live owner is never lost. No step depends on the clock.
- */
-async function reapDeadLock(lockPath: string, expectedToken: string): Promise<void> {
-  const trash = `${lockPath}.dead.${process.pid}.${randomUUID()}`
-  try {
-    await rename(lockPath, trash)
-  } catch (error: unknown) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return
-    throw error
-  }
-  const moved = await readLockOwner(trash)
-  if (moved !== undefined && moved.token === expectedToken) {
-    await rm(trash, { force: true })
-    return
-  }
-  // The path was re-created between the read and the rename. Restore the file
-  // we moved without clobbering whoever owns the path now.
-  for (let attempt = 0; attempt < 50; attempt += 1) {
-    try {
-      await link(trash, lockPath)
-      await rm(trash, { force: true })
-      return
-    } catch (error: unknown) {
-      const code = (error as NodeJS.ErrnoException).code
-      if (code !== 'EEXIST') throw error
-      await new Promise(resolve => setTimeout(resolve, 20))
-    }
-  }
-  throw new Error(
-    'xAI OAuth token store lock changed during recovery and could not be restored; '
-    + `inspect ${lockPath} before retrying.`,
-  )
-}
-
-/**
  * One non-reentrant exclusive transaction over a token store.
  *
  * Independent same-process callers queue; true recursion (a call made inside
  * the running transaction) fails fast. Across processes the owner is
- * identified by pid and token: a live owner is never stolen, a dead owner is
- * reaped only after its exact file is renamed and verified, and release only
- * unlinks the caller's own lock. Every wait is bounded and abortable, and an
- * unreadable lock is reported instead of being removed by age.
+ * identified by pid and token: a live owner is never stolen, release only
+ * unlinks the caller's own lock, and an unreadable or dead-owner lock is
+ * reported instead of being removed. Every wait is bounded and abortable.
+ *
+ * The protection is cooperative: another program that writes the token file
+ * without taking this lock cannot be serialized.
+ *
+ * Dead-owner recovery is deliberately manual. Atomically removing a lock only
+ * while it still carries the dead owner's token is not possible with plain
+ * files (an unlink or rename is unconditional), so any automatic recovery
+ * could detach a newer live lock that took the freed path. The error names the
+ * file so the owner can remove it after confirming nobody is signing in.
  */
 async function withStoreLock<T>(
   config: OAuthConfig,
@@ -730,13 +698,14 @@ async function withStoreLock<T>(
         await sleep(STORE_LOCK_POLL_MS, signal)
         continue
       }
-      if (Date.now() >= deadline) {
-        throw new Error(
-          `xAI OAuth token store lock from a dead process (pid ${current.pid}) could not be recovered `
-          + `within ${STORE_LOCK_WAIT_MS} ms.`,
-        )
-      }
-      await reapDeadLock(lockPath, current.token)
+      // Fail closed. An atomic compare-and-remove does not exist on a plain
+      // filesystem, so removing a dead owner's lock could detach a newer live
+      // lock that took the freed path. Recovery stays manual and explicit.
+      throw new Error(
+        `xAI OAuth token store lock at ${lockPath} belongs to a process that is no longer running `
+        + `(pid ${current.pid}). Remove that file only after confirming no other dsh or CLI process `
+        + 'is signing in, then retry.',
+      )
     }
     try {
       signal?.throwIfAborted()
@@ -784,7 +753,12 @@ export async function refreshStoredTokens(
 ): Promise<StoredTokens> {
   const tokens = await loadStoredTokens(config)
   if (tokens === null) throw missingTokenError()
-  if (tokens.refreshToken === null) {
+  const rejectedAccessToken = options.rejectedAccessToken
+  // A request that failed with an older token is not a reason to fail when a
+  // newer usable generation is already in the store: the locked re-read below
+  // decides, including the access-only case.
+  const superseded = rejectedAccessToken !== undefined && tokens.accessToken !== rejectedAccessToken
+  if (tokens.refreshToken === null && !superseded) {
     if (options.force === true || tokenNeedsRefresh(tokens)) {
       throw new Error('xAI OAuth has no refresh_token; re-run `dsh-llm-xai-oauth login --force`.')
     }
@@ -798,9 +772,14 @@ export async function refreshStoredTokens(
   const operation = withStoreLock(config, options.signal, async () => {
     const current = await loadCanonicalTokens(config)
     if (current === null) throw missingTokenError()
-    if (options.rejectedAccessToken !== undefined && current.accessToken !== options.rejectedAccessToken) {
-      // The rejected request named a generation that is already gone: a newer
-      // token is in the store, so reuse it instead of rotating it again.
+    if (rejectedAccessToken !== undefined && current.accessToken !== rejectedAccessToken) {
+      // The rejected request named a generation that is already gone. Reuse
+      // the newer one instead of rotating it again, but only if it still works
+      // without a refresh grant; a missing grant for a dead token is a real
+      // failure, not a superseded success.
+      if (current.refreshToken === null && tokenFreshness(current) !== 'usable') {
+        throw new Error('xAI OAuth has no refresh_token; re-run `dsh-llm-xai-oauth login --force`.')
+      }
       return current
     }
     if (!generationMatches(current, generationOf(attempt))) return current
