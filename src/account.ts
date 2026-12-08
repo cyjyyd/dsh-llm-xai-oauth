@@ -44,6 +44,8 @@ export interface PublicAccountStatus {
   usedPercent?: number
   /** Milliseconds since the epoch of the last successful credit read. */
   usageFetchedAt?: number
+  /** Explicit reset instant from the provider; absent means unknown. */
+  resetsAt?: number
   /** Set when credits could not be read but the account is otherwise signed in. */
   usageUnavailable?: boolean
   /** The saved grant was rejected, so the page must start a new authorization. */
@@ -350,6 +352,7 @@ export class AccountSession {
         remainingPercent: usage.remainingPercent,
         usedPercent: usage.usedPercent,
         usageFetchedAt: usage.fetchedAt,
+        ...usage.resetsAt === undefined ? {} : { resetsAt: usage.resetsAt },
         ...usage.plan === null ? {} : { plan: usage.plan },
       },
       ...this.usageFailure ? { usageUnavailable: true } : {},

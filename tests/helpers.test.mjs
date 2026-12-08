@@ -13,6 +13,7 @@ import {
   grokClientHeaders,
   classifyAccountIssue,
   remainingPercent,
+  resetAtFromPayload,
   snapshotFromPayloads,
   loginCommandText,
   usageCommandText,
@@ -1164,6 +1165,18 @@ test('a rejected grant is never re-adopted from a local token file', async () =>
   const marker = await readFile(join(authDir, 'rejected-tokens.json'), 'utf8')
   assert.equal(marker.includes('dead-access-token'), false)
   assert.equal(marker.includes('dead-refresh-token'), false)
+})
+
+test('credit reset time is explicit and never estimated', () => {
+  const now = 1_700_000_000_000
+  const parsed = snapshotFromPayloads(
+    { config: { creditUsagePercent: 20, reset_at: '2023-11-15T00:00:00.000Z' } },
+    { subscription: { plan: 'SuperGrok' } },
+    now,
+  )
+  assert.equal(parsed.snapshot.resetsAt, Date.parse('2023-11-15T00:00:00.000Z'))
+  assert.equal(snapshotFromPayloads({ config: { creditUsagePercent: 20 } }, null, now).snapshot.resetsAt, undefined)
+  assert.equal(resetAtFromPayload({ retry_after: 30 }, now), undefined)
 })
 
 test('account issues keep a temporary failure signed in and name exhaustion', () => {

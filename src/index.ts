@@ -82,7 +82,7 @@ export {
   grokClientHeaders,
   MIN_CLIENT_VERSION,
 } from './oauth.js'
-export { classifyAccountIssue, remainingPercent, snapshotFromPayloads, usedPercentFromBilling } from './usage.js'
+export { classifyAccountIssue, remainingPercent, resetAtFromPayload, snapshotFromPayloads, usedPercentFromBilling } from './usage.js'
 export type { AccountIssue } from './usage.js'
 export type { CreditReadResult, CreditSnapshot } from './usage.js'
 

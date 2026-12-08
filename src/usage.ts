@@ -12,6 +12,8 @@ export interface CreditSnapshot {
   /** Percent already consumed, as the billing endpoint reports it. */
   usedPercent: number
   plan: string | null
+  /** Explicit credit reset instant, never estimated from the read time. */
+  resetsAt?: number
   /** When this snapshot was read, milliseconds since the epoch. */
   fetchedAt: number
 }
@@ -67,6 +69,28 @@ export function usedPercentFromBilling(payload: unknown): number | null {
   return typeof used === 'number' && Number.isFinite(used) ? used : null
 }
 
+/** A future reset instant explicitly present in a billing or user payload. */
+export function resetAtFromPayload(payload: unknown, now = Date.now()): number | undefined {
+  const values = namedValues(payload, /reset/u)
+  for (const value of values) {
+    const parsed = typeof value === 'number'
+      ? value > 1_000_000_000_000 ? value : value * 1000
+      : typeof value === 'string' ? Date.parse(value) : Number.NaN
+    if (Number.isFinite(parsed) && parsed > now) return parsed
+  }
+  return undefined
+}
+
+function namedValues(value: unknown, pattern: RegExp, depth = 0): unknown[] {
+  if (depth > 4 || value === null || typeof value !== 'object') return []
+  const found: unknown[] = []
+  for (const [key, nested] of Object.entries(value as Record<string, unknown>)) {
+    if (pattern.test(key)) found.push(nested)
+    found.push(...namedValues(nested, pattern, depth + 1))
+  }
+  return found
+}
+
 export function planFromUser(payload: unknown): string | null {
   if (payload === null || typeof payload !== 'object') return null
   const record = payload as Record<string, unknown>
@@ -114,6 +138,9 @@ export function snapshotFromPayloads(
       remainingPercent: remaining,
       usedPercent: Math.round(Math.min(100, Math.max(0, used)) * 10) / 10,
       plan: planFromUser(user),
+      ...resetAtFromPayload(billing, now) === undefined && resetAtFromPayload(user, now) === undefined
+        ? {}
+        : { resetsAt: resetAtFromPayload(billing, now) ?? resetAtFromPayload(user, now) },
       fetchedAt: now,
     },
   }

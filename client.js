@@ -23,6 +23,11 @@ window.__ModuleLoader__.load({
       'usage-unavailable': 'Credit is temporarily unavailable.',
       'refresh-succeeded': 'Sign-in refreshed',
       'quota-exhausted': 'Credit is exhausted.',
+      refreshing: 'Refreshing sign-in',
+      'reset-unknown': 'Reset unknown',
+      'reset-at': 'Resets {time}',
+      'last-read': 'Last read {time}',
+      details: 'Credit details',
       'reauthorize': 'The saved sign-in expired. Sign in again to restore credit.',
       'reauthorize-action': 'Sign in again',
       retry: 'Try again',
@@ -47,6 +52,11 @@ window.__ModuleLoader__.load({
       'usage-unavailable': '额度暂时无法读取。',
       'refresh-succeeded': '登录已刷新',
       'quota-exhausted': '额度已用完。',
+      refreshing: '正在刷新登录',
+      'reset-unknown': '重置时间未知',
+      'reset-at': '{time} 重置',
+      'last-read': '最近读取 {time}',
+      details: '额度详情',
       'reauthorize': '保存的登录已失效，重新登录后才能读取额度。',
       'reauthorize-action': '重新登录',
       retry: '重试',
@@ -87,8 +97,10 @@ window.__ModuleLoader__.load({
         const schedule = () => {
           const current = statusRef.current
           const waiting = current.phase === 'waiting'
+          const quiet = current.issue === 'quota-exhausted'
+            || (typeof current.resetsAt === 'number' && current.resetsAt > Date.now())
           const used = typeof current.usedPercent === 'number' ? current.usedPercent : 0
-          timer = window.setTimeout(read, waiting ? 2000 : used >= 80 ? 30000 : pollMs)
+          timer = window.setTimeout(read, waiting ? 2000 : quiet ? 300000 : used >= 80 ? 30000 : pollMs)
         }
         const read = () => {
           fetch(accountUrl('', '?refresh=1'), { headers: { accept: 'application/json' } })
@@ -232,13 +244,29 @@ window.__ModuleLoader__.load({
       return selected
     }
 
+    function formatClock(value) {
+      if (typeof value !== 'number' || !Number.isFinite(value)) return ''
+      return new Intl.DateTimeFormat(undefined, { month: 'numeric', day: 'numeric', hour: 'numeric', minute: '2-digit' }).format(value)
+    }
+
     function QuotaDock({ t, app, sessionId }) {
       const grokSelected = useGrokRoute(app, sessionId)
       const { status, post } = useAccount(60000, grokSelected)
+      const [open, setOpen] = useState(false)
       if (!grokSelected) return null
       const percent = formatPercent(status.remainingPercent)
+      const reset = typeof status.resetsAt === 'number' ? t('reset-at', { time: formatClock(status.resetsAt) }) : t('reset-unknown')
+      const details = h('div', { key: 'details', style: { ...dockStyle(), marginLeft: 18 } }, [
+        status.plan || '',
+        reset,
+        typeof status.usageFetchedAt === 'number' ? t('last-read', { time: formatClock(status.usageFetchedAt) }) : '',
+        status.issue === 'temporary-unavailable' ? t('usage-unavailable') : '',
+      ].filter(Boolean).join(' · '))
       if (status.issue === 'quota-exhausted') {
-        return h('span', { role: 'status', style: dockStyle() }, t('quota-exhausted'))
+        return h('div', {}, [
+          h('button', { key: 'summary', type: 'button', style: dockStyle(), onClick: () => setOpen(value => !value) }, t('quota-exhausted')),
+          open ? details : null,
+        ])
       }
       if (status.phase === 'waiting') {
         return h('span', { role: 'status', style: dockStyle() }, t('dock-waiting'))
@@ -251,22 +279,27 @@ window.__ModuleLoader__.load({
           }, status.reauthorizationRequired ? t('reauthorize-action') : t('dock-sign-in'))
         }
         return status.phase === 'signed-in' && status.usageUnavailable
-          ? h('span', { style: dockStyle() }, t('usage-unavailable'))
+          ? h('div', {}, [
+            h('button', { key: 'summary', type: 'button', style: dockStyle(), onClick: () => setOpen(value => !value) }, t('usage-unavailable')),
+            open ? details : null,
+          ])
           : null
       }
-      return h('div', {
-        role: 'status',
-        'aria-label': `${t('dock-label')} ${percent}%`,
-        title: status.plan || t('dock-label'),
-        style: dockStyle(),
-      }, [
-        h('span', { key: 'track', 'aria-hidden': true, style: trackStyle() }, h('span', { style: {
-          display: 'block', height: '100%', width: `${Math.max(0, Math.min(100, status.remainingPercent))}%`,
-          background: creditColor(status.remainingPercent),
-        } })),
-        h('span', { key: 'label' }, status.issue === 'refresh-succeeded'
-          ? `${t('refresh-succeeded')} · ${t('remaining', { percent })}`
-          : t('remaining', { percent })),
+      return h('div', {}, [
+        h('button', {
+          key: 'summary', type: 'button', role: 'status', style: dockStyle(),
+          'aria-label': `${t('dock-label')} ${percent}%`,
+          onClick: () => setOpen(value => !value),
+        }, [
+          h('span', { key: 'track', 'aria-hidden': true, style: trackStyle() }, h('span', { style: {
+            display: 'block', height: '100%', width: `${Math.max(0, Math.min(100, status.remainingPercent))}%`,
+            background: creditColor(status.remainingPercent),
+          } })),
+          h('span', { key: 'label' }, status.issue === 'refresh-succeeded'
+            ? `${t('refresh-succeeded')} · ${t('remaining', { percent })}`
+            : t('remaining', { percent })),
+        ]),
+        open ? details : null,
       ])
     }
 
