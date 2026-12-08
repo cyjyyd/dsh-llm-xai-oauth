@@ -15,6 +15,7 @@ import z from '@deepseek-ai/schemastery'
 import { LlmError, resolveRetryPolicy, RetryPolicySchema } from '@deepseek-ai/dsh-llm'
 import type { RetryPolicyConfig } from '@deepseek-ai/dsh-llm'
 import { deepEqualJson } from './dsh-compat.js'
+import { isPermanentRefreshRejection } from './errors.js'
 import { MAX_TIMER_DELAY_MS } from '@deepseek-ai/dsh-timeout'
 import {
   DEFAULT_CONTEXT_WINDOW,
@@ -25,7 +26,7 @@ import {
   mergeXaiCatalog,
 } from './adapter.js'
 import type { XaiCatalogModel, XaiConnectionOptions } from './adapter.js'
-import { createAccountSession } from './account.js'
+import { createAccountSession, readCreditSnapshot } from './account.js'
 import type { AccountSession, PublicAccountStatus } from './account.js'
 import { bootstrapXaiOAuth } from './bootstrap.js'
 import {
@@ -36,16 +37,52 @@ import {
   defaultOAuthConfig,
   getAccessToken,
   refreshAccessTokenAfterUnauthorized,
+  refreshStoredTokens,
   proxyDispatcher,
 } from './oauth.js'
 import type { XaiReasoningEffort } from './serialize.js'
 import { fetch as undiciFetch } from 'undici'
 
-function credentialFailureCode(error: unknown): 'MISSING_CREDENTIAL' | 'AUTH' | 'SERVER' {
+type CredentialFailureCode = 'MISSING_CREDENTIAL' | 'AUTH' | 'RATE_LIMIT' | 'SERVER'
+
+/**
+ * Map a credential failure onto the host's stable codes.
+ *
+ * A permanent refresh rejection is AUTH. A 5xx is SERVER, and a 429 is
+ * RATE_LIMIT (not AUTH): the token endpoint rate-limiting a refresh says
+ * nothing about whether the credential is valid, and its own `Retry-After`
+ * hint is preserved below instead of being dropped.
+ */
+export function credentialFailureCode(error: unknown): CredentialFailureCode {
+  // Guard the mapper itself: null/undefined and primitives have no fields, and
+  // asking for them must classify as a server/unknown failure, not throw.
+  if (typeof error !== 'object' || error === null) return 'SERVER'
+  if (isPermanentRefreshRejection(error)) return 'AUTH'
+  const typed = error as { stage?: unknown; status?: unknown; code?: unknown; name?: unknown }
+  const status = typeof typed.status === 'number' ? typed.status : undefined
+  const code = typeof typed.code === 'string' ? typed.code : ''
+  if (/^(?:ECONNRESET|ETIMEDOUT|ECONNREFUSED|UND_ERR_)/u.test(code)) return 'SERVER'
+  if (status !== undefined) {
+    if (status >= 500) return 'SERVER'
+    if (status === 429) return 'RATE_LIMIT'
+    if (status >= 400 && typed.stage === 'refresh') return 'AUTH'
+  }
+  if (typed.stage === 'refresh') return 'AUTH'
   const message = error instanceof Error ? error.message : String(error)
   if (/no refresh_token|expired or unverified|not configured|re-run/u.test(message)) return 'MISSING_CREDENTIAL'
-  if (/\b(?:503|502|504|429|ECONN|ETIMED|fetch failed|network)\b/iu.test(message)) return 'SERVER'
-  return 'AUTH'
+  return 'SERVER'
+}
+
+/** Facts the host contract accepts, only when the provider stated them. */
+function credentialFailureOptions(error: unknown): { status?: number; providerRetryAfterMs?: number } {
+  if (typeof error !== 'object' || error === null) return {}
+  const typed = error as { status?: unknown; providerRetryAfterMs?: unknown }
+  return {
+    ...typeof typed.status === 'number' ? { status: typed.status } : {},
+    ...typeof typed.providerRetryAfterMs === 'number' && typed.providerRetryAfterMs > 0
+      ? { providerRetryAfterMs: typed.providerRetryAfterMs }
+      : {},
+  }
 }
 
 export { XaiAdapter, catalogModelFromListing, explicitResetAtMs, mergeXaiCatalog, providerRetryAfterMs } from './adapter.js'
@@ -267,11 +304,6 @@ export function resolveAdapterOptions(config: Config): XaiConnectionOptions {
 
 export async function apply(ctx: Context, config: Config): Promise<void> {
   const oauth = defaultOAuthConfig()
-  const ready = bootstrapXaiOAuth(oauth, ctx).catch((error: unknown) => {
-    ctx.logger.warn('llm-xai-oauth: startup token search / login did not finish')
-    ctx.logger.warn(error)
-    return undefined
-  })
 
   const current: () => Config = () => plainConfig(config)
   let lastRaw: Config | undefined
@@ -294,6 +326,30 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
   }
   options()
 
+  // Bootstrap needs a verifier that uses this route's real endpoint. One
+  // bounded authenticated read proves an access-only grant; a refresh-bearing
+  // grant is proved by one forced refresh.
+  const ready = bootstrapXaiOAuth(oauth, ctx, {
+    verify: async candidate => {
+      if (candidate.refreshToken !== null) {
+        await refreshStoredTokens(oauth, { force: true })
+        return
+      }
+      const connection = options()
+      const snapshot = await readCreditSnapshot(
+        connection.baseURL,
+        candidate.accessToken,
+        connection.clientVersion,
+        connection.clientMode,
+      )
+      if (snapshot === null) throw new Error('the xAI endpoint did not confirm the saved access token')
+    },
+  }).catch((error: unknown) => {
+    ctx.logger.warn('llm-xai-oauth: startup token search / login did not finish')
+    ctx.logger.warn(error)
+    return undefined
+  })
+
   const resolveAccessToken = async (): Promise<string> => {
     await ready
     try {
@@ -302,20 +358,26 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
       throw new LlmError(
         error instanceof Error ? error.message : 'xAI OAuth token is unavailable',
         credentialFailureCode(error),
-        { cause: error },
+        { cause: error, ...credentialFailureOptions(error) },
       )
     }
   }
 
-  const refreshAccessToken = async (): Promise<string> => {
+  const refreshAccessToken = async (
+    connection: XaiConnectionOptions,
+    rejectedAccessToken?: string,
+  ): Promise<string> => {
+    void connection
     await ready
     try {
-      return await refreshAccessTokenAfterUnauthorized(oauth)
+      // The refused generation travels with the retry so a store that another
+      // process already rotated is reused instead of rotated again.
+      return await refreshAccessTokenAfterUnauthorized(oauth, rejectedAccessToken)
     } catch (error) {
       throw new LlmError(
         error instanceof Error ? error.message : 'xAI OAuth token refresh failed',
         credentialFailureCode(error),
-        { cause: error },
+        { cause: error, ...credentialFailureOptions(error) },
       )
     }
   }

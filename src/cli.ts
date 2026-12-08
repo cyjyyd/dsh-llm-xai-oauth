@@ -42,6 +42,10 @@ within 5 minutes of expiry. Install it with:
   dsh-llm-xai-oauth daemon --install
   dsh-llm-xai-oauth daemon --uninstall
 
+Exit codes: 0 success, 1 usage, environment, or verification failure,
+2 authorization required (the saved grant can no longer be used; run
+login --force).
+
 `)
 }
 
@@ -67,6 +71,11 @@ async function printStatus(): Promise<number> {
     process.stderr.write(`Looked at ${config.authFile} and ${config.grokCliAuthFile}.\n`)
     process.stderr.write('Run: dsh-llm-xai-oauth login\n')
     return 1
+  }
+  const freshness = tokenFreshness(tokens)
+  if (freshness === 'expired-unrefreshable' || freshness === 'unverified') {
+    process.stderr.write(`Token is ${freshness}; run \`dsh-llm-xai-oauth login --force\`.\n`)
+    return 2
   }
   process.stdout.write(`file:     ${config.authFile}\n`)
   process.stdout.write(`source:   ${tokens.source}\n`)
@@ -96,7 +105,16 @@ async function runLogin(force: boolean, visual = false): Promise<number> {
   if (result.tokens === null) {
     process.stderr.write(`${result.reason ?? 'xAI OAuth is not configured'}\n`)
     process.stderr.write('Re-run with --force from a terminal that can open auth.x.ai.\n')
-    return 1
+    // 2 is "authorization required": the saved grant cannot be reused. A usage
+    // or environment failure stays 1.
+    return result.needsAuthorization === true ? 2 : 1
+  }
+  if (result.verified !== true) {
+    // A saved token that no server accepted is not a successful login: never
+    // print "Reused" or exit 0 on local freshness alone.
+    process.stderr.write(`${result.reason ?? 'the saved SuperGrok token could not be verified'}\n`)
+    process.stderr.write('Retry when the network is available, or re-run with --force.\n')
+    return result.needsAuthorization === true ? 2 : 1
   }
   if (!result.loggedIn) {
     process.stdout.write(`Reused SuperGrok token (${result.tokens.source}).\n`)
@@ -169,6 +187,8 @@ export async function runRefreshDaemon(
       const tokens = await loadStoredTokens(config)
       if (tokens === null) {
         log(missingHint())
+      } else if (tokenFreshness(tokens) === 'expired-unrefreshable' || tokenFreshness(tokens) === 'unverified') {
+        log(`token is ${tokenFreshness(tokens)}; login required`)
       } else if (tokenNeedsRefresh(tokens)) {
         const next = await refreshStoredTokens(config, { signal: options.signal })
         log(`refreshed SuperGrok token; ${formatExpiry(next)}`)

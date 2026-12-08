@@ -127,7 +127,7 @@ import {
   planRequestBudget,
   shouldTriggerCompaction,
 } from '../lib/context-budget.js'
-import { mkdtemp, mkdir, readFile, writeFile } from 'node:fs/promises'
+import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -245,9 +245,12 @@ test('bootstrap reuses a local token, skips login, and writes dsh defaults', asy
       loggedIn = true
       throw new Error('login should not run')
     },
+    // R4-A: reuse now needs server evidence; this test supplies the seam.
+    verify: async () => undefined,
     applyDefault: async () => 'file',
   })
   assert.equal(result.tokens?.accessToken, 'abc')
+  assert.equal(result.verified, true)
   assert.equal(result.loggedIn, false)
   assert.equal(result.dsh, 'file')
   assert.equal(loggedIn, false)
@@ -366,18 +369,18 @@ import { runRefreshDaemon } from '../lib/cli.js'
 
 test('two processes share one refresh instead of rotating the token twice', async () => {
   const home = await mkdtemp(join(tmpdir(), 'dsh-xai-lock-'))
-  const root = join(home, 'plugin')
-  await mkdir(join(root, 'lib'), { recursive: true })
-  await writeFile(join(root, 'package.json'), JSON.stringify({ name: 'refresh-lock', type: 'module' }))
-  await writeFile(join(root, 'lib', 'oauth.js'), await readFile(new URL('../lib/oauth.js', import.meta.url)))
   const auth = join(home, 'auth.json')
   await writeFile(auth, JSON.stringify({
     access_token: 'old-access', refresh_token: 'old-refresh', expires_at: Date.now() - 1000,
   }))
-  const probe = join(fileURLToPath(new URL('.', import.meta.url)), `refresh-lock-${Date.now()}.mjs`)
+  // The probe belongs in the temporary tree, never in the repository's tests/
+  // directory: a killed run must not leave a generated file there. It imports
+  // the real built module by absolute URL, so module resolution still walks the
+  // repository's node_modules for `undici`.
+  const probe = join(home, 'refresh-lock-probe.mjs')
   await writeFile(probe, `
     import { createServer } from 'node:http'
-    import { refreshStoredTokens } from '../lib/oauth.js'
+    import { refreshStoredTokens } from ${JSON.stringify(new URL('../lib/oauth.js', import.meta.url).href)}
     const hits = []
     const server = createServer((request, response) => {
       let body = ''
@@ -403,25 +406,31 @@ test('two processes share one refresh instead of rotating the token twice', asyn
     console.log(JSON.stringify({ hits: hits.length, same: refreshed.accessToken === second.accessToken }))
     server.close()
   `)
-  const { spawn } = await import('node:child_process')
-  const result = await new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, [probe], {
-      cwd: fileURLToPath(new URL('..', import.meta.url)),
-      env: { ...process.env, NODE_PATH: fileURLToPath(new URL('../node_modules', import.meta.url)) },
-      stdio: ['ignore', 'pipe', 'pipe'],
+  try {
+    const { spawn } = await import('node:child_process')
+    const result = await new Promise((resolve, reject) => {
+      const child = spawn(process.execPath, [probe], {
+        cwd: home,
+        env: { ...process.env, NODE_PATH: fileURLToPath(new URL('../node_modules', import.meta.url)) },
+        stdio: ['ignore', 'pipe', 'pipe'],
+      })
+      let output = ''
+      child.stdout.on('data', chunk => { output += chunk })
+      child.stderr.on('data', chunk => { output += chunk })
+      child.on('exit', code => code === 0 ? resolve(output) : reject(new Error(output)))
     })
-    let output = ''
-    child.stdout.on('data', chunk => { output += chunk })
-    child.stderr.on('data', chunk => { output += chunk })
-    child.on('exit', code => code === 0 ? resolve(output) : reject(new Error(output)))
-  })
-  assert.match(String(result), /"hits":1/)
-  assert.match(String(result), /"same":true/)
+    assert.match(String(result), /"hits":1/)
+    assert.match(String(result), /"same":true/)
+  } finally {
+    await rm(home, { recursive: true, force: true })
+  }
 })
 
-test('expired or unverified tokens without a refresh grant are not usable', () => {
+test('expired grants without a refresh token are unusable; unknown expiry with one is due', () => {
   assert.equal(tokenFreshness({ accessToken: 'a', refreshToken: null, expiresAt: Date.now() - 1, clientId: null, source: 'grok-bridge' }), 'expired-unrefreshable')
   assert.equal(tokenFreshness({ accessToken: 'a', refreshToken: null, expiresAt: null, clientId: null, source: 'grok-bridge' }), 'unverified')
+  // R3-04: an unknown expiry is only "unverified" when there is no way to ask
+  // the server. With a refresh token it is eligible for one bounded refresh.
   assert.equal(tokenFreshness({ accessToken: 'a', refreshToken: 'r', expiresAt: null, clientId: null, source: 'grok-bridge' }), 'refresh-due')
 })
 
@@ -1095,7 +1104,7 @@ test('an expired stored token is refreshed, not treated as a dead login', async 
   }
   const tokens = await loadStoredTokens(config)
   assert.equal(tokenNeedsRefresh(tokens), true)
-  assert.equal(refreshGrantRejected(new Error('xAI OAuth token refresh failed (HTTP 400): invalid_grant: Invalid or unknown refresh token')), true)
+  assert.equal(refreshGrantRejected({ name: 'OAuthOperationError', stage: 'refresh', status: 400, providerCode: 'invalid_grant', permanent: true }), true)
   assert.equal(refreshGrantRejected(new Error('xAI OAuth token refresh failed (HTTP 503): upstream unavailable')), false)
   assert.equal(refreshGrantRejected(new Error('fetch failed')), false)
 })
@@ -1203,10 +1212,10 @@ test('credit reset time comes from the current period end', () => {
 })
 
 test('account issues keep a temporary failure signed in and name exhaustion', () => {
-  assert.equal(classifyAccountIssue(new Error('xAI OAuth token refresh failed (HTTP 400): invalid_grant: Invalid or unknown refresh token')), 'refresh-rejected')
-  assert.equal(classifyAccountIssue(new Error('xAI OAuth token refresh failed (HTTP 503): upstream unavailable')), 'temporary-unavailable')
-  assert.equal(classifyAccountIssue(new Error('fetch failed')), 'temporary-unavailable')
-  assert.equal(classifyAccountIssue(new Error('SuperGrok credit quota exhausted')), 'quota-exhausted')
+  assert.equal(classifyAccountIssue({ stage: 'refresh', status: 400, providerCode: 'invalid_grant', permanent: true }), 'refresh-rejected')
+  assert.equal(classifyAccountIssue({ stage: 'refresh', status: 503, permanent: false, code: 'ETIMEDOUT' }), 'temporary-unavailable')
+  assert.equal(classifyAccountIssue({ status: 500, code: 'ECONNRESET' }), 'temporary-unavailable')
+  assert.equal(classifyAccountIssue({ stage: 'billing', providerCode: 'quota' }), 'quota-exhausted')
   assert.equal(usageCommandText({ phase: 'signed-in', issue: 'quota-exhausted' }), 'SuperGrok credit is exhausted.')
   assert.equal(usageCommandText({ phase: 'signed-in', issue: 'temporary-unavailable' }), 'SuperGrok credit is temporarily unavailable.')
 })
@@ -1214,16 +1223,19 @@ test('account issues keep a temporary failure signed in and name exhaustion', ()
 test('a billing 401 refreshes once and keeps the login', async () => {
   let reads = 0
   let refreshes = 0
+  // The refresh really rotates the store: a commit is only accepted when the
+  // store still holds the generation the successful retry read used.
+  let accessToken = 'expired-access-token'
   const reader = {
     async loadTokens() {
       return {
-        accessToken: 'rejected-access-token', refreshToken: 'live-refresh-token',
+        accessToken, refreshToken: 'live-refresh-token',
         expiresAt: Date.now() + 3_600_000, clientId: null, source: 'grok-bridge',
       }
     },
     async discardRejected() { throw new Error('a billing refusal must not discard the login') },
-    async accessToken() { return 'expired-access-token' },
-    async refreshAfterUnauthorized() { refreshes += 1; return 'fresh-access-token' },
+    async accessToken() { return accessToken },
+    async refreshAfterUnauthorized() { refreshes += 1; accessToken = 'fresh-access-token'; return accessToken },
     async startDevice() { throw new Error('unused') },
     async pollDevice() { throw new Error('unused') },
     async open() { return false },
@@ -1259,10 +1271,10 @@ test('HTTP 400 invalid_grant retires the saved login and starts a new grant', as
       discarded += 1
     },
     async accessToken() {
-      throw new Error('xAI OAuth token refresh failed (HTTP 400): invalid_grant: Invalid or unknown refresh token')
+      throw { name: 'OAuthOperationError', stage: 'refresh', status: 400, providerCode: 'invalid_grant', permanent: true }
     },
     async refreshAfterUnauthorized() {
-      throw new Error('xAI OAuth token refresh failed (HTTP 400): invalid_grant: Invalid or unknown refresh token')
+      throw { name: 'OAuthOperationError', stage: 'refresh', status: 400, providerCode: 'invalid_grant', permanent: true }
     },
     async startDevice() {
       return {
@@ -1299,11 +1311,14 @@ test('HTTP 400 invalid_grant retires the saved login and starts a new grant', as
   assert.equal(rejected.phase, 'signed-out')
   assert.equal(rejected.reauthorizationRequired, true)
   assert.equal(rejected.remainingPercent, undefined)
-  assert.equal(discarded, 1)
+  // R3-02: retirement happens once, inside the oauth store transaction, with a
+  // compare-and-retire on the exact generation. The session must not perform a
+  // second, unlocked deletion of its own.
+  assert.equal(discarded, 0)
   const waiting = await session.beginLogin(false)
   assert.equal(waiting.phase, 'waiting')
   assert.equal(waiting.userCode, 'WXYZ-1234')
-  assert.equal(discarded, 2)
+  assert.equal(discarded, 0)
   session.dispose()
 })
 

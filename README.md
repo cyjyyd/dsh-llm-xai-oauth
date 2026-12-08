@@ -224,6 +224,12 @@ journalctl --user -u dsh-llm-xai-oauth.service -n 50
 | token exists but dsh still uses DeepSeek | `agent-default-model` is not `xai` | `/model`, or edit settings.yaml |
 | `daemon --install` fails | no user systemd / linger | use cron, or `loginctl enable-linger $USER` |
 
+If a previous process was killed while writing the token store, the store can be
+left locked. The plugin reports the exact `refresh.lock` path and never removes
+it automatically; follow
+[docs/manual-lock-recovery.md](docs/manual-lock-recovery.md). Automatic crash
+recovery is deferred to a separately approved change.
+
 `HTTPS_PROXY` / `HTTP_PROXY` apply to login, refresh, and chat.
 
 Override client / endpoints only when xAI changes them:

@@ -108,18 +108,30 @@ window.__ModuleLoader__.load({
       const [failed, setFailed] = useState(false)
       const statusRef = React.useRef(status)
       const misses = React.useRef(0)
+      // Monotonic ordering: a response may only be applied while it is newer
+      // than the last one applied, so a slow read can never overwrite a newer
+      // action result.
+      const issued = React.useRef(0)
+      const applied = React.useRef(0)
       statusRef.current = status
+      const apply = body => {
+        statusRef.current = body
+        setStatus(body)
+      }
       useEffect(() => {
         if (!active) return undefined
         let stopped = false
         let timer = 0
         const noteMiss = () => {
-          if (statusRef.current.phase !== 'waiting') return
+          // A transport failure is not an authorization error: keep the phase
+          // the server last reported and surface the failure separately.
+          if (statusRef.current.phase !== 'waiting') {
+            setFailed(true)
+            return
+          }
           misses.current += 1
           if (misses.current < 3) return
-          const failed = { phase: 'error', message: '' }
-          statusRef.current = failed
-          setStatus(failed)
+          setFailed(true)
         }
         const schedule = () => {
           const current = statusRef.current
@@ -130,15 +142,17 @@ window.__ModuleLoader__.load({
           timer = window.setTimeout(read, waiting ? 2000 : quiet ? 300000 : used >= 80 ? 30000 : pollMs)
         }
         const read = () => {
+          const ticket = ++issued.current
           fetch(accountUrl('', '?refresh=1'), { headers: { accept: 'application/json' } })
             .then(response => response.json().then(body => ({ ok: response.ok, body })).catch(() => null))
             .then(result => {
               if (stopped || result === null) return noteMiss()
               const body = result.body
               if (result.ok && body && typeof body.phase === 'string') {
+                if (ticket < applied.current) return
+                applied.current = ticket
                 misses.current = 0
-                statusRef.current = body
-                setStatus(body)
+                apply(body)
                 setFailed(false)
                 return
               }
@@ -151,6 +165,7 @@ window.__ModuleLoader__.load({
         return () => { stopped = true; window.clearTimeout(timer) }
       }, [active, pollMs])
       const post = path => {
+        const ticket = ++issued.current
         setBusy(true)
         setFailed(false)
         fetch(accountUrl(path), {
@@ -160,10 +175,10 @@ window.__ModuleLoader__.load({
         })
           .then(response => response.json().then(body => ({ ok: response.ok, body })))
           .then(result => {
-            if (result.body && typeof result.body.phase === 'string') {
-              statusRef.current = result.body
-              setStatus(result.body)
-            }
+            // A user action outranks every read that was in flight before it.
+            if (ticket < applied.current) return
+            applied.current = ticket
+            if (result.body && typeof result.body.phase === 'string') apply(result.body)
             setFailed(!result.ok)
           })
           .catch(() => setFailed(true))
@@ -190,7 +205,9 @@ window.__ModuleLoader__.load({
       const { status, busy, failed, post } = useAccount(60000)
       const [copied, setCopied] = useState(false)
       const phase = status.phase || 'signed-out'
-      const percent = formatPercent(status.remainingPercent)
+      // A failed read leaves the last snapshot for context, but a stale percentage
+      // must never be rendered as the current one.
+      const percent = status.usageUnavailable === true ? '' : formatPercent(status.remainingPercent)
       const children = [h('strong', { key: 'title', style: { fontSize: 14 } }, t('title'))]
       if (phase === 'waiting') {
         children.push(
@@ -216,6 +233,16 @@ window.__ModuleLoader__.load({
             }, t('cancel')),
           ]),
         )
+      } else if (status.reauthorizationRequired) {
+        // A retirement outranks a displayable credit figure: the page must
+        // offer the new authorization instead of looking healthy.
+        children.push(
+          h('p', { key: 'hint', style: hintStyle() }, t('reauthorize')),
+          h('button', {
+            key: 'start', type: 'button', style: buttonStyle(true), disabled: busy,
+            onClick: () => post('/login'),
+          }, busy ? t('signing-in') : t('reauthorize-action')),
+        )
       } else if (phase === 'signed-in') {
         const detail = percent === ''
           ? (status.usageUnavailable ? t('usage-unavailable') : '')
@@ -230,14 +257,6 @@ window.__ModuleLoader__.load({
               onClick: () => post('/login'),
             }, busy ? t('signing-in') : t('sign-in-again')),
           ]),
-        )
-      } else if (status.reauthorizationRequired) {
-        children.push(
-          h('p', { key: 'hint', style: hintStyle() }, t('reauthorize')),
-          h('button', {
-            key: 'start', type: 'button', style: buttonStyle(true), disabled: busy,
-            onClick: () => post('/login'),
-          }, busy ? t('signing-in') : t('reauthorize-action')),
         )
       } else {
         children.push(
@@ -296,16 +315,24 @@ window.__ModuleLoader__.load({
         }
       }, [open])
       if (!grokSelected) return null
-      const percent = formatPercent(status.remainingPercent)
+      // A failed read leaves the last snapshot for context, but a stale percentage
+      // must never be rendered as the current one.
+      const percent = status.usageUnavailable === true ? '' : formatPercent(status.remainingPercent)
       const reset = typeof status.resetsAt === 'number' ? t('reset-at', { time: formatClock(status.resetsAt) }) : ''
-      const summary = status.issue === 'quota-exhausted'
-        ? t('quota-exhausted')
+      // Authorization comes first: a signed-out or retired grant must surface
+      // its sign-in action even when a stale percentage is still present.
+      const needsAction = status.reauthorizationRequired === true
+        || status.phase === 'signed-out'
+        || status.phase === 'unverified'
+        || status.phase === 'error'
+      const summary = needsAction
+        ? (status.reauthorizationRequired ? t('reauthorize-action') : t('dock-sign-in'))
         : status.phase === 'waiting'
           ? t('dock-waiting')
-          : percent !== ''
-            ? t('remaining', { percent })
-            : status.reauthorizationRequired || status.phase !== 'signed-in'
-              ? (status.reauthorizationRequired ? t('reauthorize-action') : t('dock-sign-in'))
+          : status.issue === 'quota-exhausted'
+            ? t('quota-exhausted')
+            : percent !== ''
+              ? t('remaining', { percent })
               : status.usageUnavailable ? t('usage-unavailable') : ''
       if (summary === '') return null
       const rows = [
@@ -328,7 +355,7 @@ window.__ModuleLoader__.load({
           'aria-haspopup': 'dialog', 'aria-expanded': open,
           'aria-label': `${t('dock-label')} ${summary}${reset === '' ? '' : ` · ${reset}`}`,
           onClick: () => {
-            if (status.phase !== 'signed-in' && status.issue !== 'quota-exhausted') post('/login')
+            if (needsAction) post('/login')
             else setOpen(value => !value)
           },
         }, [

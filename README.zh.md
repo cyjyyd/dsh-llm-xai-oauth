@@ -219,6 +219,10 @@ journalctl --user -u dsh-llm-xai-oauth.service -n 50
 | 有 token 但仍走 DeepSeek | `agent-default-model` 不是 xai | `/model` 切过去，或看 settings.yaml |
 | daemon --install 失败 | 没有用户 systemd / linger | 改用 cron，或 `loginctl enable-linger $USER` |
 
+如果上一个进程在写 token 存储时被强制结束，存储可能留下锁文件。插件会报告确切的 `refresh.lock`
+路径，且不会自动删除；请按
+[docs/manual-lock-recovery.md](docs/manual-lock-recovery.md) 人工恢复。自动崩溃恢复已延期到单独评审的改动。
+
 代理：`HTTPS_PROXY` / `HTTP_PROXY` 对登录、刷新、对话都生效。
 
 ## 它不是什么

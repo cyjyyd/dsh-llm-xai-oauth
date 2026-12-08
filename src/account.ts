@@ -12,17 +12,15 @@ import { openBrowser } from './browser.js'
 import { applyDshDefaultModel } from './dsh-defaults.js'
 import {
   defaultOAuthConfig,
-  discardRejectedTokens,
   getAccessToken,
   grokClientHeaders,
   loadStoredTokens,
   refreshAccessTokenAfterUnauthorized,
-  refreshGrantRejected,
   pollDeviceAuth,
   proxyDispatcher,
   startDeviceAuth,
+  tokenFreshness,
 } from './oauth.js'
-import { tokenFreshness } from './oauth.js'
 import type { DeviceCode, OAuthConfig, StoredTokens } from './oauth.js'
 import { billingUrl, classifyAccountIssue, snapshotFromPayloads, userUrl } from './usage.js'
 import type { AccountIssue } from './usage.js'
@@ -65,11 +63,9 @@ export interface PublicAccountStatus {
 
 export interface AccountReader {
   loadTokens(config: OAuthConfig): Promise<StoredTokens | null>
-  /** Drop a refresh grant the authorization server permanently rejected. */
-  discardRejected?: (config: OAuthConfig) => Promise<void>
   accessToken(config: OAuthConfig): Promise<string>
-  /** Force one refresh after the provider rejected the current access token. */
-  refreshAfterUnauthorized(config: OAuthConfig): Promise<string>
+  /** Force one refresh after the provider rejected this exact access token. */
+  refreshAfterUnauthorized(config: OAuthConfig, rejectedAccessToken?: string): Promise<string>
   startDevice(config: OAuthConfig, signal?: AbortSignal): Promise<DeviceCode>
   pollDevice(config: OAuthConfig, device: DeviceCode, signal?: AbortSignal): Promise<StoredTokens>
   open(url: string): Promise<boolean>
@@ -81,9 +77,8 @@ export interface AccountReader {
 export function liveAccountReader(): AccountReader {
   return {
     loadTokens: config => loadStoredTokens(config),
-    discardRejected: config => discardRejectedTokens(config),
     accessToken: config => getAccessToken(config),
-    refreshAfterUnauthorized: config => refreshAccessTokenAfterUnauthorized(config),
+    refreshAfterUnauthorized: (config, rejectedAccessToken) => refreshAccessTokenAfterUnauthorized(config, rejectedAccessToken),
     startDevice: (config, signal) => startDeviceAuth(config, signal),
     pollDevice: (config, device, signal) => pollDeviceAuth(config, device, signal),
     open: url => openBrowser(url),
@@ -101,9 +96,22 @@ async function readBody(response: { text(): Promise<string> }): Promise<string> 
   }
 }
 
+/**
+ * A resource endpoint that refuses the access token with one of the two typed
+ * grant codes. That is an access-token refusal, so the caller may refresh once;
+ * it must never be treated as proof that the refresh grant is dead.
+ */
 function rejectedGrantResponse(status: number, body: string): boolean {
-  return (status === 400 || status === 401 || status === 403)
-    && refreshGrantRejected(`HTTP ${status} ${body}`)
+  if (status !== 400) return false
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(body) as unknown
+  } catch {
+    return false
+  }
+  if (parsed === null || typeof parsed !== 'object') return false
+  const code = (parsed as { error?: unknown }).error
+  return code === 'invalid_grant' || code === 'invalid_token'
 }
 
 async function readJson(response: { ok: boolean; status: number; json(): Promise<unknown> }): Promise<unknown> {
@@ -115,8 +123,9 @@ async function readJson(response: { ok: boolean; status: number; json(): Promise
 }
 
 /**
- * Read remaining credits. A 401 means the token was refused; anything else
- * (including an unexpected body) is reported as unavailable by the caller.
+ * Read remaining credits. A 401/403 means the token was refused; anything else
+ * (including an unexpected body) is reported as unavailable by the caller,
+ * except an explicit typed resource denial, which the caller may refresh once.
  */
 export async function readCreditSnapshot(
   baseURL: string,
@@ -175,19 +184,56 @@ interface PendingGrant {
 
 const USAGE_FRESH_MS = 30_000
 
+/** True when the provider explicitly refused the access token. */
+function isAccessDenied(error: unknown): boolean {
+  if (typeof error !== 'object' || error === null) return false
+  return (error as { accessDenied?: unknown }).accessDenied === true
+}
+
+/** The generation that was actually refused, when it is known. */
+function accessDeniedGeneration(error: unknown): string | undefined {
+  if (!isAccessDenied(error)) return undefined
+  const value = (error as { rejectedGeneration?: unknown }).rejectedGeneration
+  return typeof value === 'string' && value.length > 0 ? value : undefined
+}
+
+/** Keep the refusal context when a refresh cannot prove the grant either way. */
+function markAccessDenied(error: unknown, generation: string): Error {
+  const target = error instanceof Error ? error : new Error(String(error))
+  Object.assign(target, { accessDenied: true, rejectedGeneration: generation })
+  return target
+}
+
+interface CreditRead {
+  snapshot: CreditSnapshot | null
+  /** The access token the snapshot was actually read with. */
+  token: string
+}
+
 /**
  * One account session. Login polling and credit caching live here so the
  * page and the slash commands share a single in-flight grant.
  */
 export class AccountSession {
   private pending: PendingGrant | undefined
+  private loginEpoch = 0
+  private starting: Promise<PublicAccountStatus> | undefined
   private failure: string | undefined
   private usage: CreditSnapshot | undefined
+  /** Access token the cached snapshot was read with; never the pre-refresh one. */
   private usageToken = ''
   private usageAt = 0
   private usageFailure = false
+  /** Monotonic request id so a slow older read can never overwrite a newer one. */
+  private usageEpoch = 0
   private signedIn = false
   private unverified = false
+  /** Access token currently in the store; a switch invalidates cached state. */
+  private currentGeneration = ''
+  /** Access token the authorization server last accepted in this session. */
+  private verifiedGeneration = ''
+  /** Generation an explicit refusal already invalidated; retried on demand only. */
+  private deniedGeneration = ''
   private reauthorizationRequired = false
   private issue: AccountIssue | undefined
   private plan: string | undefined
@@ -200,8 +246,15 @@ export class AccountSession {
   ) {}
 
   async status(refreshUsage = false): Promise<PublicAccountStatus> {
-    await this.refreshPresence()
-    if (refreshUsage && this.signedIn) await this.refreshUsage(false)
+    const tokens = await this.loadTokens()
+    await this.refreshPresence(tokens)
+    if (refreshUsage && this.signedIn) {
+      await this.readUsage(false)
+    } else if (this.currentGeneration !== '' && this.verifiedGeneration !== this.currentGeneration) {
+      // One authenticated read is the bounded check for a generation this
+      // session has not seen accepted yet. It never forces a refresh.
+      await this.readUsage(false)
+    }
     return this.view()
   }
 
@@ -210,17 +263,21 @@ export class AccountSession {
    * double click does not mint a second code.
    */
   async beginLogin(openVerification = false): Promise<PublicAccountStatus> {
+    if (this.starting !== undefined) return this.starting
     if (this.pending !== undefined && this.pending.expiresAt > Date.now()) {
       if (openVerification) void this.reader.open(this.pending.verificationUri)
       return this.view()
     }
+    const epoch = ++this.loginEpoch
+    this.starting = this.startLogin(openVerification, epoch).finally(() => { this.starting = undefined })
+    return this.starting
+  }
+
+  private async startLogin(openVerification: boolean, epoch: number): Promise<PublicAccountStatus> {
     this.stopPending()
     this.failure = undefined
-    if (this.reauthorizationRequired) {
-      await this.reader.discardRejected?.(this.config)
-      this.signedIn = false
-    }
     const device = await this.reader.startDevice(this.config)
+    if (epoch !== this.loginEpoch) return this.view()
     const controller = new AbortController()
     const pending: PendingGrant = {
       userCode: device.userCode,
@@ -235,53 +292,145 @@ export class AccountSession {
   }
 
   cancel(): PublicAccountStatus {
+    this.loginEpoch += 1
     this.stopPending()
     this.failure = undefined
     return this.view()
   }
 
   async refreshUsage(force: boolean): Promise<PublicAccountStatus> {
-    await this.refreshPresence()
-    if (!this.signedIn) return this.view()
-    if (!force && this.usage !== undefined && Date.now() - this.usageAt < USAGE_FRESH_MS) return this.view()
+    const tokens = await this.loadTokens()
+    await this.refreshPresence(tokens)
+    return this.readUsage(force)
+  }
+
+  /**
+   * Read credits at most once per verified credential generation.
+   *
+   * `usable` is local freshness, not server evidence: a generation this session
+   * has not seen accepted is checked here by one authenticated read, which is
+   * also what proves an unexpired token has not been revoked. The cache is keyed
+   * by the access token that produced it, a slow older read can only commit
+   * while it is still the newest request and the store still holds exactly that
+   * generation, and a failure never advances the freshness clock.
+   */
+  private async readUsage(force: boolean): Promise<PublicAccountStatus> {
+    const epoch = ++this.usageEpoch
+    const stored = await this.loadTokens()
+    if (stored === null) return this.view()
+    const generation = stored.accessToken
+    const verifying = this.verifiedGeneration !== generation
+    if (verifying && !force && this.deniedGeneration === generation) return this.view()
+    if (!verifying && !this.signedIn) return this.view()
+    if (!force && !verifying
+      && this.usage !== undefined
+      && this.usageToken === generation
+      && Date.now() - this.usageAt < USAGE_FRESH_MS) {
+      return this.view()
+    }
+    if (this.usageToken !== generation) {
+      this.usage = undefined
+      this.plan = undefined
+      this.issue = undefined
+      this.usageFailure = false
+    }
+    let effective = generation
     try {
-      const stored = await this.reader.loadTokens(this.config)
-      const snapshot = await this.readCreditsWithRefresh(stored)
-      this.usageAt = Date.now()
-      if (snapshot === null) {
+      const result = await this.readCreditsWithRefresh()
+      effective = result.token
+      if (epoch !== this.usageEpoch) return this.view()
+      const current = await this.loadTokens()
+      // Commit only while the newest request still sees exactly the generation
+      // this read used; a third generation means a newer login won.
+      if (current === null || current.accessToken !== effective) return this.view()
+      if (result.snapshot === null) {
         this.usageFailure = true
         this.issue = 'temporary-unavailable'
-      } else {
-        this.usage = snapshot
-        this.usageToken = stored?.accessToken ?? ''
-        this.usageFailure = false
-        this.issue = snapshot.remainingPercent <= 0
-          ? 'quota-exhausted'
-          : this.issue === 'refresh-succeeded' ? 'refresh-succeeded' : undefined
-        if (snapshot.plan !== null) this.plan = snapshot.plan
+        return this.view()
       }
-    } catch (error) {
+      this.usage = result.snapshot
+      this.usageToken = effective
+      this.currentGeneration = effective
+      this.verifiedGeneration = effective
+      this.deniedGeneration = ''
+      this.signedIn = true
+      this.unverified = false
+      this.reauthorizationRequired = false
       this.usageAt = Date.now()
-      this.usageFailure = true
+      this.usageFailure = false
+      this.issue = result.snapshot.remainingPercent <= 0
+        ? 'quota-exhausted'
+        : this.issue === 'refresh-succeeded' ? 'refresh-succeeded' : undefined
+      if (result.snapshot.plan !== null) this.plan = result.snapshot.plan
+    } catch (error) {
+      if (epoch !== this.usageEpoch) return this.view()
+      const latest = await this.loadTokens()
       const issue = classifyAccountIssue(error)
+      const target = accessDeniedGeneration(error) ?? generation
+      if (issue === 'refresh-rejected') {
+        // The oauth transaction retires that exact generation. Publish the
+        // requirement even when the store is already gone, but never let a
+        // stale rejection describe a different generation.
+        if (latest === null || latest.accessToken === target) {
+          this.issue = issue
+          this.signedIn = false
+          this.unverified = false
+          this.reauthorizationRequired = true
+          this.usage = undefined
+          this.plan = undefined
+          this.usageToken = ''
+          this.verifiedGeneration = ''
+          this.deniedGeneration = ''
+        }
+        this.usageFailure = true
+        return this.view()
+      }
+      // A failure says nothing about a generation the store no longer holds.
+      if (latest === null || (latest.accessToken !== target && latest.accessToken !== generation)) {
+        return this.view()
+      }
       this.issue = issue
-      // A billing 401 only means this access token was refused. Retire the
-      // login solely when the forced refresh itself was permanently rejected.
-      if (issue === 'refresh-rejected') await this.retireRejectedGrant()
+      this.usageFailure = true
+      if (isAccessDenied(error)) {
+        // An explicit refusal ends the verified claim for the generation that
+        // was actually refused, without deleting the recoverable credential.
+        // When a refresh rotated the store, that generation is the rotated one:
+        // adopt it as current and drop the refused generation's cached facts.
+        this.signedIn = false
+        this.unverified = true
+        this.verifiedGeneration = ''
+        this.deniedGeneration = target
+        if (latest.accessToken === target && target !== generation) {
+          this.currentGeneration = target
+          this.usage = undefined
+          this.usageToken = ''
+          this.plan = undefined
+        }
+        return this.view()
+      }
+      // A transport-only failure keeps a generation that was already verified
+      // recoverable; a never-verified generation is not "signed in".
+      if (this.verifiedGeneration === generation) {
+        this.signedIn = true
+      } else {
+        this.signedIn = false
+        this.unverified = true
+      }
     }
     return this.view()
   }
 
   /**
-   * Read credits, telling an expired access token apart from a dead grant.
+   * Read credits, telling a refused access token apart from a dead grant.
    *
    * The billing endpoint answers 401/403 (and sometimes HTTP 400
-   * `invalid_grant`) for an access token that has simply aged out, so the
-   * first refusal must force one refresh and retry. The login is retired only
-   * when that refresh is itself rejected, which is the state a token left by
-   * an older version reaches and cannot recover from.
+   * `invalid_grant`) for an access token that has simply aged out, so the first
+   * refusal forces one refresh and retry. The refused generation travels with
+   * that refresh: if another process already rotated the store, the newer token
+   * is reused instead of being rotated a second time. The login is retired only
+   * when the refresh itself is permanently rejected.
    */
-  private async readCreditsWithRefresh(stored: StoredTokens | null): Promise<CreditSnapshot | null> {
+  private async readCreditsWithRefresh(): Promise<CreditRead> {
     const connection = this.connection()
     const read = async (token: string): Promise<CreditSnapshot | null> => await this.reader.readCredits(
       connection.baseURL,
@@ -290,33 +439,49 @@ export class AccountSession {
       connection.clientMode,
     )
     const token = await this.reader.accessToken(this.config)
-    if (stored !== null && this.usageToken !== '' && this.usageToken !== stored.accessToken) {
-      this.usage = undefined
-      this.usageFailure = false
-    }
     try {
-      return await read(token)
+      return { snapshot: await read(token), token }
     } catch (error) {
       if (!(error instanceof CreditUnauthorized)) throw error
     }
+    let refreshed: string
+    try {
+      refreshed = await this.reader.refreshAfterUnauthorized(this.config, token)
+    } catch (error) {
+      // Keep the refusal context: the failed refresh alone would look like a
+      // transport problem and wrongly preserve a verified claim.
+      throw markAccessDenied(error, token)
+    }
     this.issue = 'refresh-succeeded'
-    const refreshed = await this.reader.refreshAfterUnauthorized(this.config)
-    return await read(refreshed)
+    // Always retry the resource, even when the refresh returned the same token
+    // text: an unchanged string is not proof that the refusal went away (the
+    // expiry or refresh token may have changed). A retry denial is a denial.
+    try {
+      return { snapshot: await read(refreshed), token: refreshed }
+    } catch (error) {
+      if (!(error instanceof CreditUnauthorized)) throw error
+      throw markAccessDenied(error, refreshed)
+    }
   }
-
   dispose(): void {
     this.stopPending()
   }
 
   private async watch(device: DeviceCode, pending: PendingGrant, signal: AbortSignal): Promise<void> {
     try {
-      await this.reader.pollDevice(this.config, device, signal)
-      if (this.pending !== pending) return
+      const granted = await this.reader.pollDevice(this.config, device, signal)
+      if (signal.aborted || this.pending !== pending) return
       this.pending = undefined
       this.failure = undefined
       this.signedIn = true
       this.reauthorizationRequired = false
+      this.unverified = false
+      this.issue = undefined
+      // A completed device grant is server evidence for its own generation.
+      this.currentGeneration = granted.accessToken
+      this.verifiedGeneration = granted.accessToken
       this.usage = undefined
+      this.usageToken = ''
       this.usageFailure = false
       try {
         await this.reader.applyDefault(this.ctx)
@@ -338,31 +503,101 @@ export class AccountSession {
     pending?.controller.abort()
   }
 
-  private async refreshPresence(): Promise<void> {
+  private async loadTokens(): Promise<StoredTokens | null> {
     try {
-      const tokens = await this.reader.loadTokens(this.config)
-      this.signedIn = tokens !== null && tokenFreshness(tokens) === 'usable'
-      this.unverified = tokens !== null && !this.signedIn
-      if (tokens === null) this.reauthorizationRequired = false
+      return await this.reader.loadTokens(this.config)
     } catch {
+      return null
+    }
+  }
+
+  /**
+   * Presence is evidence, not a guess.
+   *
+   * A usable token is local freshness only. It counts as signed in when this
+   * session already saw that exact generation accepted (or after the bounded
+   * authenticated read in `status`/`refreshUsage`), which is what catches an
+   * unexpired but revoked credential. A refresh-due grant — including an
+   * unknown expiry that has a refresh token — is verified by one bounded
+   * refresh. An elapsed grant without a refresh grant needs a new
+   * authorization, and that state is latched until a login succeeds.
+   */
+  private async refreshPresence(tokens: StoredTokens | null): Promise<void> {
+    if (tokens === null) {
+      this.currentGeneration = ''
+      this.verifiedGeneration = ''
       this.signedIn = false
+      this.unverified = false
+      this.usage = undefined
+      this.usageToken = ''
+      this.plan = undefined
+      this.issue = undefined
+      this.usageFailure = false
+      // Keep `reauthorizationRequired`: a missing file does not cancel a
+      // retirement the user still has to act on.
+      return
     }
-  }
-
-  /** A dead refresh grant must not keep the UI signed in or hide the login. */
-  private async retireRejectedGrant(): Promise<void> {
-    try {
-      await this.reader.discardRejected?.(this.config)
-    } catch {
-      // The file may be locked or absent; the UI still has to offer a new grant.
+    const generation = tokens.accessToken
+    if (generation !== this.currentGeneration) {
+      // A different credential invalidates every cached fact about the old one,
+      // but a denial marker for the generation the store just moved to stays
+      // (otherwise the next poll would re-probe an already refused token).
+      if (this.deniedGeneration !== generation) this.deniedGeneration = ''
+      this.currentGeneration = generation
+      this.usage = undefined
+      this.usageToken = ''
+      this.plan = undefined
+      this.issue = undefined
+      this.usageFailure = false
     }
-    this.signedIn = false
-    this.reauthorizationRequired = true
-    this.usage = undefined
+    const freshness = tokenFreshness(tokens)
+    if (freshness === 'expired-unrefreshable') {
+      this.signedIn = false
+      this.unverified = false
+      this.reauthorizationRequired = true
+      this.usage = undefined
+      this.plan = undefined
+      return
+    }
+    if (freshness === 'unverified') {
+      this.signedIn = false
+      this.unverified = true
+      return
+    }
+    if (freshness === 'refresh-due') {
+      try {
+        const token = await this.reader.accessToken(this.config)
+        // A successful refresh is server evidence for the rotated generation.
+        this.currentGeneration = token
+        this.verifiedGeneration = token
+        this.signedIn = true
+        this.unverified = false
+        this.reauthorizationRequired = false
+        this.issue = 'refresh-succeeded'
+      } catch (error) {
+        if (classifyAccountIssue(error) === 'refresh-rejected') {
+          this.signedIn = false
+          this.unverified = false
+          this.reauthorizationRequired = true
+          this.usage = undefined
+          this.plan = undefined
+          this.verifiedGeneration = ''
+        } else {
+          this.signedIn = false
+          this.unverified = true
+          this.issue = classifyAccountIssue(error)
+        }
+      }
+      return
+    }
+    this.signedIn = this.verifiedGeneration === generation
+    this.unverified = !this.signedIn
   }
-
   private view(): PublicAccountStatus {
-    const usage = this.usage
+    // Never render a snapshot as current when the store moved to another token.
+    const usage = this.usageToken !== '' && this.usageToken === this.currentGeneration
+      ? this.usage
+      : undefined
     const base: PublicAccountStatus = {
       phase: this.unverified ? 'unverified' : 'signed-out',
       ...this.plan === undefined ? {} : { plan: this.plan },
@@ -418,3 +653,4 @@ export function createAccountSession(
 ): AccountSession {
   return new AccountSession(defaultOAuthConfig(), reader, connection, ctx)
 }
+
