@@ -128,6 +128,7 @@ import {
 import { mkdtemp, mkdir, readFile, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 
 test('catalogModelFromListing keeps grok-4.6 xhigh and grok-4.5 high-only', () => {
   const grok46 = catalogModelFromListing({
@@ -360,6 +361,61 @@ test('applyDshDefaultModel switches a DeepSeek default to SuperGrok but leaves a
 
 import { tokenNeedsRefresh } from '../lib/oauth.js'
 import { runRefreshDaemon } from '../lib/cli.js'
+
+test('two processes share one refresh instead of rotating the token twice', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'dsh-xai-lock-'))
+  const root = join(home, 'plugin')
+  await mkdir(join(root, 'lib'), { recursive: true })
+  await writeFile(join(root, 'package.json'), JSON.stringify({ name: 'refresh-lock', type: 'module' }))
+  await writeFile(join(root, 'lib', 'oauth.js'), await readFile(new URL('../lib/oauth.js', import.meta.url)))
+  const auth = join(home, 'auth.json')
+  await writeFile(auth, JSON.stringify({
+    access_token: 'old-access', refresh_token: 'old-refresh', expires_at: Date.now() - 1000,
+  }))
+  const probe = join(fileURLToPath(new URL('.', import.meta.url)), `refresh-lock-${Date.now()}.mjs`)
+  await writeFile(probe, `
+    import { createServer } from 'node:http'
+    import { refreshStoredTokens } from '../lib/oauth.js'
+    const hits = []
+    const server = createServer((request, response) => {
+      let body = ''
+      request.on('data', chunk => { body += chunk })
+      request.on('end', () => {
+        hits.push(body)
+        setTimeout(() => {
+          response.setHeader('content-type', 'application/json')
+          response.end(JSON.stringify({ access_token: 'new-' + hits.length, refresh_token: 'rotated-' + hits.length, expires_in: 3600 }))
+        }, 150)
+      })
+    })
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+    const config = {
+      authBase: 'http://127.0.0.1:' + server.address().port, tokenPath: '/token', deviceCodePath: '/device',
+      clientId: 'client', scope: 'openid', authFile: ${JSON.stringify(auth)}, grokCliAuthFile: ${JSON.stringify(join(home, 'missing.json'))},
+      configFile: ${JSON.stringify(join(home, 'config.json'))},
+    }
+    const first = refreshStoredTokens(config)
+    await new Promise(resolve => setTimeout(resolve, 30))
+    const second = await refreshStoredTokens(config)
+    const refreshed = await first
+    console.log(JSON.stringify({ hits: hits.length, same: refreshed.accessToken === second.accessToken }))
+    server.close()
+  `)
+  const { spawn } = await import('node:child_process')
+  const result = await new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [probe], {
+      cwd: fileURLToPath(new URL('..', import.meta.url)),
+      env: { ...process.env, NODE_PATH: fileURLToPath(new URL('../node_modules', import.meta.url)) },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    })
+    let output = ''
+    child.stdout.on('data', chunk => { output += chunk })
+    child.stderr.on('data', chunk => { output += chunk })
+    child.on('exit', code => code === 0 ? resolve(output) : reject(new Error(output)))
+  })
+  assert.match(String(result), /"hits":1/)
+  assert.match(String(result), /"same":true/)
+})
 
 test('tokenNeedsRefresh treats expired and skew-window tokens as due', () => {
   const now = 1_000_000_000_000

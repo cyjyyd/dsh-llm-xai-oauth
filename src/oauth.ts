@@ -12,7 +12,7 @@
  */
 import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
-import { mkdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdir, open, readFile, rm, unlink, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { ProxyAgent, fetch as undiciFetch } from 'undici'
@@ -52,6 +52,7 @@ export interface AccessToken {
 }
 
 let inflightRefresh: Promise<StoredTokens> | undefined
+const REFRESH_LOCK_WAIT_MS = 30_000
 
 /** Filename (inside the auth directory) remembering grants the server rejected. */
 const REJECTED_FILENAME = 'rejected-tokens.json'
@@ -333,6 +334,38 @@ export function tokenNeedsRefresh(tokens: StoredTokens, now = Date.now(), skewMs
   return tokens.expiresAt - now < skewMs
 }
 
+function refreshLockFile(config: OAuthConfig): string {
+  return join(dirname(config.authFile), 'refresh.lock')
+}
+
+async function withRefreshLock<T>(
+  config: OAuthConfig,
+  signal: AbortSignal | undefined,
+  operation: () => Promise<T>,
+): Promise<T> {
+  await mkdir(dirname(config.authFile), { recursive: true, mode: 0o700 })
+  const path = refreshLockFile(config)
+  const deadline = Date.now() + REFRESH_LOCK_WAIT_MS
+  let handle
+  while (handle === undefined) {
+    signal?.throwIfAborted()
+    try {
+      handle = await open(path, 'wx', 0o600)
+    } catch (error: unknown) {
+      const code = (error as NodeJS.ErrnoException).code
+      if (code !== 'EEXIST') throw error
+      if (Date.now() >= deadline) throw new Error('xAI OAuth refresh lock timed out')
+      await new Promise(resolve => setTimeout(resolve, 100))
+    }
+  }
+  try {
+    return await operation()
+  } finally {
+    await handle.close()
+    await unlink(path).catch(() => undefined)
+  }
+}
+
 export async function refreshStoredTokens(
   config: OAuthConfig,
   options: { force?: boolean; signal?: AbortSignal } = {},
@@ -344,7 +377,15 @@ export async function refreshStoredTokens(
   }
   if (options.force !== true && !tokenNeedsRefresh(tokens)) return tokens
   if (inflightRefresh === undefined) {
-    inflightRefresh = refreshTokens(config, tokens.refreshToken, tokens.clientId, options.signal)
+    inflightRefresh = withRefreshLock(config, options.signal, async () => {
+      const current = await loadStoredTokens(config)
+      if (current === null) throw missingTokenError()
+      if (options.force !== true && !tokenNeedsRefresh(current)) return current
+      if (current.refreshToken === null) {
+        throw new Error('xAI OAuth has no refresh_token; re-run `dsh-llm-xai-oauth login --force`.')
+      }
+      return refreshTokens(config, current.refreshToken, current.clientId, options.signal)
+    })
       .catch(async (error: unknown) => {
         if (refreshGrantRejected(error)) await discardRejectedTokens(config, tokens)
         throw error
