@@ -46,11 +46,20 @@ export type AccountIssue =
  * can be retried.
  */
 export function classifyAccountIssue(error: unknown): Exclude<AccountIssue, 'refresh-succeeded'> {
-  const message = error instanceof Error ? error.message : String(error)
-  if (/\binvalid_grant\b|\binvalid_token\b|refresh token.*(expired|revoked|invalid)/iu.test(message)) {
-    return 'refresh-rejected'
+  if (typeof error === 'object' && error !== null) {
+    const typed = error as { stage?: unknown; status?: unknown; providerCode?: unknown; permanent?: unknown; code?: unknown; name?: unknown }
+    if ((typed.name === 'OAuthOperationError' || typed.permanent === true) && typed.stage === 'refresh' && typed.providerCode === 'invalid_grant') return 'refresh-rejected'
+    if (typed.stage === 'refresh' && typed.permanent === true
+      && (typed.providerCode === 'invalid_grant' || typed.providerCode === 'invalid_token')) {
+      return 'refresh-rejected'
+    }
+    if (typed.stage === 'billing' && typed.providerCode === 'quota') return 'quota-exhausted'
+    const status = typeof typed.status === 'number' ? typed.status : undefined
+    const code = typeof typed.code === 'string' ? typed.code : ''
+    if ((status !== undefined && status >= 500) || /^(?:ECONNRESET|ETIMEDOUT|ECONNREFUSED|UND_ERR_)/u.test(code)) {
+      return 'temporary-unavailable'
+    }
   }
-  if (/\bquota\b|\bcredit\b|\binsufficient\b/iu.test(message)) return 'quota-exhausted'
   return 'temporary-unavailable'
 }
 

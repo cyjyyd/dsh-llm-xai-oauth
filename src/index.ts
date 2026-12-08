@@ -42,10 +42,16 @@ import type { XaiReasoningEffort } from './serialize.js'
 import { fetch as undiciFetch } from 'undici'
 
 function credentialFailureCode(error: unknown): 'MISSING_CREDENTIAL' | 'AUTH' | 'SERVER' {
+  const typed = error as { stage?: unknown; status?: unknown; code?: unknown; name?: unknown }
+  const status = typeof typed.status === 'number' ? typed.status : undefined
+  const code = typeof typed.code === 'string' ? typed.code : ''
+  if (status === 500 || (status !== undefined && status >= 500) || /^(?:ECONNRESET|ETIMEDOUT|ECONNREFUSED|UND_ERR_)/u.test(code)) {
+    return 'SERVER'
+  }
+  if (typed.stage === 'refresh' || typed.name === 'OAuthOperationError') return 'AUTH'
   const message = error instanceof Error ? error.message : String(error)
   if (/no refresh_token|expired or unverified|not configured|re-run/u.test(message)) return 'MISSING_CREDENTIAL'
-  if (/\b(?:503|502|504|429|ECONN|ETIMED|fetch failed|network)\b/iu.test(message)) return 'SERVER'
-  return 'AUTH'
+  return 'SERVER'
 }
 
 export { XaiAdapter, catalogModelFromListing, explicitResetAtMs, mergeXaiCatalog, providerRetryAfterMs } from './adapter.js'

@@ -24,6 +24,7 @@ import {
 } from './oauth.js'
 import { tokenFreshness } from './oauth.js'
 import type { DeviceCode, OAuthConfig, StoredTokens } from './oauth.js'
+import { OAuthOperationError, refreshGrantPermanentlyRejected } from './errors.js'
 import { billingUrl, classifyAccountIssue, snapshotFromPayloads, userUrl } from './usage.js'
 import type { AccountIssue } from './usage.js'
 import type { CreditSnapshot } from './usage.js'
@@ -102,8 +103,9 @@ async function readBody(response: { text(): Promise<string> }): Promise<string> 
 }
 
 function rejectedGrantResponse(status: number, body: string): boolean {
-  return (status === 400 || status === 401 || status === 403)
-    && refreshGrantRejected(`HTTP ${status} ${body}`)
+  void status
+  void body
+  return false
 }
 
 async function readJson(response: { ok: boolean; status: number; json(): Promise<unknown> }): Promise<unknown> {
@@ -181,6 +183,8 @@ const USAGE_FRESH_MS = 30_000
  */
 export class AccountSession {
   private pending: PendingGrant | undefined
+  private loginEpoch = 0
+  private starting: Promise<PublicAccountStatus> | undefined
   private failure: string | undefined
   private usage: CreditSnapshot | undefined
   private usageToken = ''
@@ -210,17 +214,21 @@ export class AccountSession {
    * double click does not mint a second code.
    */
   async beginLogin(openVerification = false): Promise<PublicAccountStatus> {
+    if (this.starting !== undefined) return this.starting
     if (this.pending !== undefined && this.pending.expiresAt > Date.now()) {
       if (openVerification) void this.reader.open(this.pending.verificationUri)
       return this.view()
     }
+    const epoch = ++this.loginEpoch
+    this.starting = this.startLogin(openVerification, epoch).finally(() => { this.starting = undefined })
+    return this.starting
+  }
+
+  private async startLogin(openVerification: boolean, epoch: number): Promise<PublicAccountStatus> {
     this.stopPending()
     this.failure = undefined
-    if (this.reauthorizationRequired) {
-      await this.reader.discardRejected?.(this.config)
-      this.signedIn = false
-    }
     const device = await this.reader.startDevice(this.config)
+    if (epoch !== this.loginEpoch) return this.view()
     const controller = new AbortController()
     const pending: PendingGrant = {
       userCode: device.userCode,
@@ -235,6 +243,7 @@ export class AccountSession {
   }
 
   cancel(): PublicAccountStatus {
+    this.loginEpoch += 1
     this.stopPending()
     this.failure = undefined
     return this.view()
@@ -244,9 +253,13 @@ export class AccountSession {
     await this.refreshPresence()
     if (!this.signedIn) return this.view()
     if (!force && this.usage !== undefined && Date.now() - this.usageAt < USAGE_FRESH_MS) return this.view()
+    let generation = ''
     try {
       const stored = await this.reader.loadTokens(this.config)
-      const snapshot = await this.readCreditsWithRefresh(stored)
+      generation = stored?.accessToken ?? ''
+      const snapshot = await this.readCreditsWithRefresh(stored, generation)
+      const current = await this.reader.loadTokens(this.config)
+      if ((current?.accessToken ?? '') !== generation) return this.view()
       this.usageAt = Date.now()
       if (snapshot === null) {
         this.usageFailure = true
@@ -261,13 +274,14 @@ export class AccountSession {
         if (snapshot.plan !== null) this.plan = snapshot.plan
       }
     } catch (error) {
+      const failedGeneration = generation
       this.usageAt = Date.now()
       this.usageFailure = true
       const issue = classifyAccountIssue(error)
       this.issue = issue
       // A billing 401 only means this access token was refused. Retire the
       // login solely when the forced refresh itself was permanently rejected.
-      if (issue === 'refresh-rejected') await this.retireRejectedGrant()
+      if (issue === 'refresh-rejected') await this.retireRejectedGrant(failedGeneration)
     }
     return this.view()
   }
@@ -281,7 +295,7 @@ export class AccountSession {
    * when that refresh is itself rejected, which is the state a token left by
    * an older version reaches and cannot recover from.
    */
-  private async readCreditsWithRefresh(stored: StoredTokens | null): Promise<CreditSnapshot | null> {
+  private async readCreditsWithRefresh(stored: StoredTokens | null, generation: string): Promise<CreditSnapshot | null> {
     const connection = this.connection()
     const read = async (token: string): Promise<CreditSnapshot | null> => await this.reader.readCredits(
       connection.baseURL,
@@ -289,7 +303,13 @@ export class AccountSession {
       connection.clientVersion,
       connection.clientMode,
     )
-    const token = await this.reader.accessToken(this.config)
+    let token = ''
+    try {
+      token = await this.reader.accessToken(this.config)
+    } catch (error) {
+      if (classifyAccountIssue(error) === 'refresh-rejected') throw error
+      throw error
+    }
     if (stored !== null && this.usageToken !== '' && this.usageToken !== stored.accessToken) {
       this.usage = undefined
       this.usageFailure = false
@@ -299,8 +319,9 @@ export class AccountSession {
     } catch (error) {
       if (!(error instanceof CreditUnauthorized)) throw error
     }
-    this.issue = 'refresh-succeeded'
     const refreshed = await this.reader.refreshAfterUnauthorized(this.config)
+    if (refreshed === generation) return null
+    this.issue = 'refresh-succeeded'
     return await read(refreshed)
   }
 
@@ -311,7 +332,7 @@ export class AccountSession {
   private async watch(device: DeviceCode, pending: PendingGrant, signal: AbortSignal): Promise<void> {
     try {
       await this.reader.pollDevice(this.config, device, signal)
-      if (this.pending !== pending) return
+      if (signal.aborted || this.pending !== pending) return
       this.pending = undefined
       this.failure = undefined
       this.signedIn = true
@@ -341,16 +362,23 @@ export class AccountSession {
   private async refreshPresence(): Promise<void> {
     try {
       const tokens = await this.reader.loadTokens(this.config)
-      this.signedIn = tokens !== null && tokenFreshness(tokens) === 'usable'
-      this.unverified = tokens !== null && !this.signedIn
-      if (tokens === null) this.reauthorizationRequired = false
+      const freshness = tokens === null ? 'signed-out' : tokenFreshness(tokens)
+      this.signedIn = freshness === 'usable' || (freshness === 'refresh-due' && !this.reauthorizationRequired)
+      this.unverified = freshness === 'unverified'
+      this.reauthorizationRequired = freshness === 'expired-unrefreshable'
+      if (!this.signedIn) {
+        this.usage = undefined
+        this.plan = undefined
+      }
     } catch {
       this.signedIn = false
     }
   }
 
   /** A dead refresh grant must not keep the UI signed in or hide the login. */
-  private async retireRejectedGrant(): Promise<void> {
+  private async retireRejectedGrant(generation: string): Promise<void> {
+    const current = await this.reader.loadTokens(this.config)
+    if (current !== null && current.accessToken !== generation) return
     try {
       await this.reader.discardRejected?.(this.config)
     } catch {

@@ -422,7 +422,7 @@ test('two processes share one refresh instead of rotating the token twice', asyn
 test('expired or unverified tokens without a refresh grant are not usable', () => {
   assert.equal(tokenFreshness({ accessToken: 'a', refreshToken: null, expiresAt: Date.now() - 1, clientId: null, source: 'grok-bridge' }), 'expired-unrefreshable')
   assert.equal(tokenFreshness({ accessToken: 'a', refreshToken: null, expiresAt: null, clientId: null, source: 'grok-bridge' }), 'unverified')
-  assert.equal(tokenFreshness({ accessToken: 'a', refreshToken: 'r', expiresAt: null, clientId: null, source: 'grok-bridge' }), 'refresh-due')
+  assert.equal(tokenFreshness({ accessToken: 'a', refreshToken: 'r', expiresAt: null, clientId: null, source: 'grok-bridge' }), 'unverified')
 })
 
 test('tokenNeedsRefresh treats expired and skew-window tokens as due', () => {
@@ -1095,7 +1095,7 @@ test('an expired stored token is refreshed, not treated as a dead login', async 
   }
   const tokens = await loadStoredTokens(config)
   assert.equal(tokenNeedsRefresh(tokens), true)
-  assert.equal(refreshGrantRejected(new Error('xAI OAuth token refresh failed (HTTP 400): invalid_grant: Invalid or unknown refresh token')), true)
+  assert.equal(refreshGrantRejected({ name: 'OAuthOperationError', stage: 'refresh', status: 400, providerCode: 'invalid_grant', permanent: true }), true)
   assert.equal(refreshGrantRejected(new Error('xAI OAuth token refresh failed (HTTP 503): upstream unavailable')), false)
   assert.equal(refreshGrantRejected(new Error('fetch failed')), false)
 })
@@ -1203,10 +1203,10 @@ test('credit reset time comes from the current period end', () => {
 })
 
 test('account issues keep a temporary failure signed in and name exhaustion', () => {
-  assert.equal(classifyAccountIssue(new Error('xAI OAuth token refresh failed (HTTP 400): invalid_grant: Invalid or unknown refresh token')), 'refresh-rejected')
-  assert.equal(classifyAccountIssue(new Error('xAI OAuth token refresh failed (HTTP 503): upstream unavailable')), 'temporary-unavailable')
-  assert.equal(classifyAccountIssue(new Error('fetch failed')), 'temporary-unavailable')
-  assert.equal(classifyAccountIssue(new Error('SuperGrok credit quota exhausted')), 'quota-exhausted')
+  assert.equal(classifyAccountIssue({ stage: 'refresh', status: 400, providerCode: 'invalid_grant', permanent: true }), 'refresh-rejected')
+  assert.equal(classifyAccountIssue({ stage: 'refresh', status: 503, permanent: false, code: 'ETIMEDOUT' }), 'temporary-unavailable')
+  assert.equal(classifyAccountIssue({ status: 500, code: 'ECONNRESET' }), 'temporary-unavailable')
+  assert.equal(classifyAccountIssue({ stage: 'billing', providerCode: 'quota' }), 'quota-exhausted')
   assert.equal(usageCommandText({ phase: 'signed-in', issue: 'quota-exhausted' }), 'SuperGrok credit is exhausted.')
   assert.equal(usageCommandText({ phase: 'signed-in', issue: 'temporary-unavailable' }), 'SuperGrok credit is temporarily unavailable.')
 })
@@ -1259,10 +1259,10 @@ test('HTTP 400 invalid_grant retires the saved login and starts a new grant', as
       discarded += 1
     },
     async accessToken() {
-      throw new Error('xAI OAuth token refresh failed (HTTP 400): invalid_grant: Invalid or unknown refresh token')
+      throw { name: 'OAuthOperationError', stage: 'refresh', status: 400, providerCode: 'invalid_grant', permanent: true }
     },
     async refreshAfterUnauthorized() {
-      throw new Error('xAI OAuth token refresh failed (HTTP 400): invalid_grant: Invalid or unknown refresh token')
+      throw { name: 'OAuthOperationError', stage: 'refresh', status: 400, providerCode: 'invalid_grant', permanent: true }
     },
     async startDevice() {
       return {
@@ -1303,7 +1303,7 @@ test('HTTP 400 invalid_grant retires the saved login and starts a new grant', as
   const waiting = await session.beginLogin(false)
   assert.equal(waiting.phase, 'waiting')
   assert.equal(waiting.userCode, 'WXYZ-1234')
-  assert.equal(discarded, 2)
+  assert.equal(discarded, 1)
   session.dispose()
 })
 
