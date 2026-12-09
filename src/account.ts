@@ -26,7 +26,7 @@ import { billingUrl, classifyAccountIssue, snapshotFromPayloads, userUrl } from 
 import type { AccountIssue } from './usage.js'
 import type { CreditSnapshot } from './usage.js'
 
-export type AccountPhase = 'signed-out' | 'unverified' | 'waiting' | 'signed-in' | 'error'
+export type AccountPhase = 'signed-out' | 'unverified' | 'checking' | 'waiting' | 'signed-in' | 'error'
 
 /** Everything the page is allowed to render. */
 export interface PublicAccountStatus {
@@ -226,6 +226,9 @@ export class AccountSession {
   private usageFailure = false
   /** Monotonic request id so a slow older read can never overwrite a newer one. */
   private usageEpoch = 0
+  /** Same-generation credit read already in flight; redundant polls join it. */
+  private usageFlight: Promise<PublicAccountStatus> | undefined
+  private usageFlightGeneration = ''
   private signedIn = false
   private unverified = false
   /** Access token currently in the store; a switch invalidates cached state. */
@@ -244,6 +247,14 @@ export class AccountSession {
     private readonly connection: () => { baseURL: string; clientVersion: string; clientMode: string },
     private readonly ctx: Context | undefined,
   ) {}
+
+  /**
+   * The public state a passive poll may render without starting another read.
+   * An in-flight verification stays `checking` instead of looking signed out.
+   */
+  async preview(): Promise<PublicAccountStatus> {
+    return this.view()
+  }
 
   async status(refreshUsage = false): Promise<PublicAccountStatus> {
     const tokens = await this.loadTokens()
@@ -315,6 +326,28 @@ export class AccountSession {
    * generation, and a failure never advances the freshness clock.
    */
   private async readUsage(force: boolean): Promise<PublicAccountStatus> {
+    const stored = await this.loadTokens()
+    if (stored !== null
+      && this.usageFlight !== undefined
+      && this.usageFlightGeneration === stored.accessToken
+      && !force) {
+      return this.usageFlight
+    }
+    const flight = this.readUsageOnce(force)
+    if (stored !== null) {
+      this.usageFlight = flight
+      this.usageFlightGeneration = stored.accessToken
+      void flight.finally(() => {
+        if (this.usageFlight === flight) {
+          this.usageFlight = undefined
+          this.usageFlightGeneration = ''
+        }
+      })
+    }
+    return flight
+  }
+
+  private async readUsageOnce(force: boolean): Promise<PublicAccountStatus> {
     const epoch = ++this.usageEpoch
     const stored = await this.loadTokens()
     if (stored === null) return this.view()
@@ -343,6 +376,9 @@ export class AccountSession {
       // Commit only while the newest request still sees exactly the generation
       // this read used; a third generation means a newer login won.
       if (current === null || current.accessToken !== effective) return this.view()
+      // A refusal during this same read already published the authoritative state.
+      // The first billing response in that call must not be committed afterwards.
+      if (this.issue === 'refresh-rejected' || this.reauthorizationRequired) return this.view()
       if (result.snapshot === null) {
         this.usageFailure = true
         this.issue = 'temporary-unavailable'
@@ -599,7 +635,11 @@ export class AccountSession {
       ? this.usage
       : undefined
     const base: PublicAccountStatus = {
-      phase: this.unverified ? 'unverified' : 'signed-out',
+      phase: this.reauthorizationRequired
+        ? 'signed-out'
+        : this.unverified
+          ? (this.usageFlight !== undefined && this.usageFlightGeneration === this.currentGeneration ? 'checking' : 'unverified')
+          : 'signed-out',
       ...this.plan === undefined ? {} : { plan: this.plan },
       ...usage === undefined ? {} : {
         remainingPercent: usage.remainingPercent,
