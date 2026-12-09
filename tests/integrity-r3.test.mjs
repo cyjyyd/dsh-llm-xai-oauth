@@ -1,3 +1,4 @@
+import './isolate.mjs'
 /**
  * R3 regressions: real cross-process contention, real mock OAuth responses,
  * and the transaction/verification contracts the R3 review asked for.
@@ -777,7 +778,10 @@ test('R3-05 presence needs server evidence for a refresh-due grant', async () =>
     undefined,
   )
   const second = await verified.status()
-  assert.equal(second.phase, 'signed-in')
+  // Server evidence is established; the credit read is still pending, so the
+  // truthful public state is "signed in, reading credit" rather than a login.
+  assert.equal(second.phase, 'reading-credit')
+  assert.equal(second.remainingPercent, undefined)
 })
 
 test('R3-05 a retirement survives a later missing-token poll', async () => {

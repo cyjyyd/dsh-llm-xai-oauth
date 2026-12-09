@@ -1,3 +1,4 @@
+import './isolate.mjs'
 /**
  * R5 narrow regressions.
  *
@@ -28,6 +29,7 @@ import {
   loadStoredTokens,
   refreshAccessTokenAfterUnauthorized,
   refreshStoredTokens,
+  rememberRejectedTokens,
 } from '../lib/oauth.js'
 
 const WORKER = fileURLToPath(new URL('./fixtures/r3-worker.mjs', import.meta.url))
@@ -698,6 +700,42 @@ test('UX-P1 a usable credential reports checking until the credit read commits',
   assert.equal(settled.phase, 'signed-in')
   assert.equal(settled.remainingPercent, 99)
   assert.equal(reads, 1, 'settling the first read must not start another')
+})
+
+test('R2-03 a delayed success for a retired generation cannot resurrect it', { timeout: 20_000 }, async () => {
+  const home = await mkdtemp(join(tmpdir(), 'r2-stale-retired-'))
+  let release
+  const gate = new Promise(resolve => { release = resolve })
+  let billingEntered = false
+  const { server, base } = await listen(async (_request, _body, response) => {
+    billingEntered = true
+    await gate
+    json(response, 200, { config: { creditUsagePercent: 20 } })
+  })
+  try {
+    const config = configFor(home, base)
+    await writeFile(config.authFile, JSON.stringify({
+      access_token: 'stale-access', refresh_token: 'stale-refresh', expires_at: Date.now() + 3_600_000,
+    }))
+    const session = liveSession(config, base)
+    const pending = session.status(true)
+    for (let attempt = 0; attempt < 100 && !billingEntered; attempt += 1) await delay(10)
+    assert.equal(billingEntered, true)
+    // The store is retired while this read is still in flight.
+    await rm(config.authFile)
+    await rememberRejectedTokens(config, {
+      accessToken: 'stale-access', refreshToken: 'stale-refresh',
+      expiresAt: Date.now() + 3_600_000, clientId: null, source: 'grok-bridge',
+    })
+    release()
+    const settled = await pending
+    assert.notEqual(settled.phase, 'signed-in', JSON.stringify(settled))
+    assert.equal(settled.remainingPercent, undefined, 'a retired generation leaked a credit figure')
+    assert.notEqual(settled.reauthorizationRequired, true, 'a stale read invented a local retirement')
+  } finally {
+    await closeServer(server)
+    await rm(home, { recursive: true, force: true })
+  }
 })
 
 test('R5.1 a same-token refresh retries the resource and stays verified', { timeout: 20_000 }, async () => {

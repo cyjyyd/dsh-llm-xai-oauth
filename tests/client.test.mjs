@@ -1,3 +1,4 @@
+import './isolate.mjs'
 /**
  * R3-05 / R3-07 frontend regressions against the real `client.js`.
  *
@@ -11,6 +12,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
 import { fileURLToPath } from 'node:url'
+import { startAccountHost, json } from './support/account-route.mjs'
 
 const CLIENT_SOURCE = fileURLToPath(new URL('../client.js', import.meta.url))
 
@@ -317,7 +319,9 @@ test('R3-05 the dock prefers authorization over a quota-exhausted percentage', a
   })
   await flush()
   const text = flattenText(view.tree)
-  assert.match(text, /reading-credit/u, `an unverified grant was treated as a login failure: ${text}`)
+  // A failed check is recoverable: offer the check retry, never a login, and
+  // never a stale quota badge.
+  assert.match(text, /retry-check/u, `an unverified grant was not offered a check retry: ${text}`)
   assert.equal(text.includes('quota-exhausted'), false)
   assert.equal(text.includes('dock-sign-in'), false)
   view.unmount()
@@ -394,6 +398,226 @@ test('UX-P1 an authoritative signed-out status is the only path to the login act
   const text = flattenText(view.tree)
   assert.match(text, /dock-sign-in/u, `an authoritative signed-out state hid login: ${text}`)
   view.unmount()
+})
+
+function lastDelay(timers) {
+  const entry = timers.pending[timers.pending.length - 1]
+  return entry === undefined ? undefined : entry.ms
+}
+
+/** Fire the single pending timer and return once the triggered work settles. */
+async function tick(timers) {
+  const entry = timers.pending[0]
+  assert.notEqual(entry, undefined, 'expected one pending poll timer')
+  timers.pending.shift()
+  entry.fn()
+  await flush()
+}
+
+test('R2-01 an unverified check offers retry, never a login', async () => {
+  const timers = manualTimers()
+  const { calls, fetchImpl } = controlledFetch()
+  const { runtime, registered, ctx } = await loadModule({ timers, fetchImpl })
+  const QuotaDock = registered.get('conversation.composer.dock')
+  const dock = runtime.mount(QuotaDock, { t: key => key, app: ctx, sessionId: 's1' })
+  await flush()
+  calls[0].resolve({ ok: true, json: async () => ({ phase: 'unverified', issue: 'temporary-unavailable', usageUnavailable: true }) })
+  await flush()
+  const dockText = flattenText(dock.tree)
+  assert.match(dockText, /retry-check/u, `dock hid the check retry: ${dockText}`)
+  assert.equal(dockText.includes('dock-sign-in'), false)
+  const retry = findButton(dock.tree, text => text.includes('retry-check'))
+  assert.notEqual(retry, undefined)
+  retry.props.onClick()
+  await flush()
+  assert.equal(calls.at(-1).url.includes('retry=1'), true, `retry did not request a manual check: ${calls.at(-1).url}`)
+  dock.unmount()
+
+  const LoginCard = registered.get('settings.models.footer')
+  const card = runtime.mount(LoginCard, { t: key => key })
+  await flush()
+  calls.at(-1).resolve({ ok: true, json: async () => ({ phase: 'unverified' }) })
+  await flush()
+  const cardText = flattenText(card.tree)
+  assert.match(cardText, /verify-failed/u, `card did not explain the failed check: ${cardText}`)
+  assert.match(cardText, /sign-in-again/u, 'manual re-sign-in must stay available in settings')
+  assert.equal(cardText.includes('sign-in '), false, `card offered an automatic login path: ${cardText}`)
+  card.unmount()
+})
+
+test('R2-01 reading-credit is a truthful pending state without any action', async () => {
+  const timers = frozenTimers()
+  const { calls, fetchImpl } = controlledFetch()
+  const { runtime, registered, ctx } = await loadModule({ timers, fetchImpl })
+  const QuotaDock = registered.get('conversation.composer.dock')
+  const view = runtime.mount(QuotaDock, { t: key => key, app: ctx, sessionId: 's1' })
+  await flush()
+  calls[0].resolve({ ok: true, json: async () => ({ phase: 'reading-credit' }) })
+  await flush()
+  const text = flattenText(view.tree)
+  assert.match(text, /reading-credit/u)
+  assert.equal(text.includes('dock-sign-in'), false)
+  assert.equal(text.includes('percentage'), false)
+  view.unmount()
+})
+
+test('R2-02 a failed check backs off instead of polling every 2s', async () => {
+  const timers = manualTimers()
+  const { calls, fetchImpl } = controlledFetch()
+  const { runtime, registered, ctx } = await loadModule({ timers, fetchImpl })
+  const QuotaDock = registered.get('conversation.composer.dock')
+  const view = runtime.mount(QuotaDock, { t: key => key, app: ctx, sessionId: 's1' })
+  await flush()
+  calls[0].resolve({ ok: true, json: async () => ({ phase: 'unverified' }) })
+  await flush()
+  assert.equal(lastDelay(timers) >= 5000, true, `failure retried after ${lastDelay(timers)}ms`)
+  await tick(timers)
+  calls.at(-1).resolve({ ok: true, json: async () => ({ phase: 'unverified', retryAfterMs: 7000 }) })
+  await flush()
+  assert.equal(lastDelay(timers) >= 7000, true, `provider Retry-After was ignored: ${lastDelay(timers)}`)
+  view.unmount()
+})
+
+test('R2-02 short polling has a finite budget', async () => {
+  const timers = manualTimers()
+  const { calls, fetchImpl } = controlledFetch()
+  const { runtime, registered, ctx } = await loadModule({ timers, fetchImpl })
+  const QuotaDock = registered.get('conversation.composer.dock')
+  const view = runtime.mount(QuotaDock, { t: key => key, app: ctx, sessionId: 's1' })
+  await flush()
+  for (let index = 0; index < 20; index += 1) {
+    calls.at(-1).resolve({ ok: true, json: async () => ({ phase: 'checking' }) })
+    await flush()
+    const delay = lastDelay(timers)
+    assert.notEqual(delay, undefined, `no timer after checking poll ${index}`)
+    if (index >= 16) assert.equal(delay, 10000, `short poll budget did not expire: ${delay}`)
+    await tick(timers)
+  }
+  view.unmount()
+})
+
+test('R2-02 one timer and one read per tick, even with a late action result', async () => {
+  const timers = manualTimers()
+  const { calls, fetchImpl } = controlledFetch()
+  const { runtime, registered } = await loadModule({ timers, fetchImpl })
+  const LoginCard = registered.get('settings.models.footer')
+  const view = runtime.mount(LoginCard, { t: key => key })
+  await flush()
+  calls[0].resolve({ ok: true, json: async () => ({ phase: 'signed-out' }) })
+  await flush()
+  assert.equal(timers.pending.length, 1)
+  // Start a poll that will still be in flight when the user acts.
+  await tick(timers)
+  const staleRead = calls.at(-1)
+  const signIn = findButton(view.tree, text => text.includes('sign-in'))
+  signIn.props.onClick()
+  await flush()
+  const pendingPost = calls.at(-1)
+  assert.equal(pendingPost.method, 'POST')
+  pendingPost.resolve({ ok: true, json: async () => ({ phase: 'waiting', userCode: 'ABCD', verificationUri: 'http://x' }) })
+  await flush()
+  assert.match(flattenText(view.tree), /ABCD/u)
+  // The earlier read is now genuinely older and must not overwrite the action.
+  staleRead.resolve({ ok: true, json: async () => ({ phase: 'signed-out' }) })
+  await flush()
+  assert.match(flattenText(view.tree), /ABCD/u, 'a stale read overwrote the action result')
+  assert.equal(timers.pending.length, 1, `duplicate poll chains: ${timers.pending.length}`)
+  for (let index = 0; index < 4; index += 1) {
+    const before = calls.length
+    await tick(timers)
+    calls.at(-1).resolve({ ok: true, json: async () => ({ phase: 'waiting', userCode: 'ABCD', verificationUri: 'http://x' }) })
+    await flush()
+    assert.equal(calls.length - before, 1, 'a tick produced more than one read')
+    assert.equal(timers.pending.length, 1, 'a tick left a duplicate timer behind')
+  }
+  view.unmount()
+})
+
+test('R2-02 unmount aborts the pending read and leaves no timer', async () => {
+  const timers = manualTimers()
+  const { calls, fetchImpl } = controlledFetch()
+  const { runtime, registered } = await loadModule({ timers, fetchImpl })
+  const LoginCard = registered.get('settings.models.footer')
+  const view = runtime.mount(LoginCard, { t: key => key })
+  await flush()
+  const pending = calls[0]
+  view.unmount()
+  assert.equal(timers.pending.length, 0, 'unmount left a poll scheduled')
+  pending.resolve({ ok: true, json: async () => ({ phase: 'signed-in', remainingPercent: 50 }) })
+  await flush()
+  assert.equal(calls.length, 1, 'a resolved read after unmount started another request')
+})
+
+test('R2-01 signed-in but unreadable quota offers a check retry', async () => {
+  const timers = frozenTimers()
+  const { calls, fetchImpl } = controlledFetch()
+  const { runtime, registered, ctx } = await loadModule({ timers, fetchImpl })
+  const QuotaDock = registered.get('conversation.composer.dock')
+  const view = runtime.mount(QuotaDock, { t: key => key, app: ctx, sessionId: 's1' })
+  await flush()
+  calls[0].resolve({ ok: true, json: async () => ({ phase: 'signed-in', usageUnavailable: true }) })
+  await flush()
+  const text = flattenText(view.tree)
+  assert.match(text, /usage-unavailable/u)
+  assert.equal(text.includes('dock-sign-in'), false)
+  const button = findButton(view.tree, value => value.includes('usage-unavailable'))
+  assert.notEqual(button, undefined, 'no retry action for an unreadable quota')
+  button.props.onClick()
+  await flush()
+  assert.equal(calls.at(-1).url.includes('retry=1'), true)
+  view.unmount()
+})
+
+test('R2-03 client + registered route: a completed grant becomes credit without reload or second login', async () => {
+  const host = await startAccountHost({
+    token: null,
+    billing: (_request, response) => json(response, 200, { config: { creditUsagePercent: 1 } }),
+    auth: (_request, body, response) => decodeURIComponent(body).includes('grant_type=urn:ietf:params:oauth:grant-type:device_code')
+      ? json(response, 200, { access_token: 'N-access', refresh_token: 'N-refresh', expires_in: 3600 })
+      : json(response, 400, { error: 'unexpected' }),
+  })
+  const timers = manualTimers()
+  const posts = []
+  const fetchImpl = async (url, init = {}) => {
+    const parsed = new URL(url, 'http://127.0.0.1')
+    const route = host.routes.get(parsed.pathname)
+    if (route === undefined) throw new Error(`no registered route for ${parsed.pathname}`)
+    const method = init.method ?? 'GET'
+    if (method === 'POST') posts.push(parsed.pathname)
+    const request = new Request(`http://127.0.0.1${parsed.pathname}${parsed.search}`, {
+      method,
+      headers: init.headers,
+      body: init.body,
+    })
+    return route.fetch(request)
+  }
+  const deadline = Date.now() + 6000
+  const advanceUntil = async check => {
+    while (Date.now() < deadline) {
+      if (check()) return true
+      if (timers.pending.length > 0) await tick(timers)
+      await new Promise(resolve => setTimeout(resolve, 120))
+    }
+    return check()
+  }
+  try {
+    const { runtime, registered } = await loadModule({ timers, fetchImpl })
+    const LoginCard = registered.get('settings.models.footer')
+    const view = runtime.mount(LoginCard, { t: key => key })
+    assert.equal(await advanceUntil(() => flattenText(view.tree).includes('sign-in')), true, flattenText(view.tree))
+    const signIn = findButton(view.tree, text => text.includes('sign-in'))
+    signIn.props.onClick()
+    assert.equal(await advanceUntil(() => flattenText(view.tree).includes('TEST-CODE')), true, flattenText(view.tree))
+    assert.equal(posts.length, 1)
+    assert.equal(await advanceUntil(() => /reading-credit|remaining/u.test(flattenText(view.tree))), true, flattenText(view.tree))
+    assert.equal(await advanceUntil(() => flattenText(view.tree).includes('remaining')), true, flattenText(view.tree))
+    assert.equal(posts.length, 1, 'a second login was started automatically')
+    assert.equal(host.counts.device, 1, 'a second device grant was minted')
+    assert.equal(flattenText(view.tree).includes('verify-failed'), false)
+    view.unmount()
+  } finally {
+    await host.close()
+  }
 })
 
 test('R4-D the dock does not render a stale percentage when the read failed', async () => {
