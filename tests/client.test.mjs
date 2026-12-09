@@ -187,6 +187,30 @@ const frozenTimers = () => ({
   clearTimeout: () => {},
 })
 
+/** Record scheduled delays and fire one by hand. Nothing runs on its own. */
+function manualTimers() {
+  let next = 1
+  const pending = []
+  return {
+    pending,
+    setTimeout(fn, ms) {
+      const id = next++
+      pending.push({ id, ms, fn })
+      return id
+    },
+    clearTimeout(id) {
+      const index = pending.findIndex(entry => entry.id === id)
+      if (index >= 0) pending.splice(index, 1)
+    },
+    fire(id) {
+      const index = pending.findIndex(entry => entry.id === id)
+      if (index < 0) throw new Error(`timer ${id} is not pending`)
+      const [entry] = pending.splice(index, 1)
+      entry.fn()
+    },
+  }
+}
+
 async function flush(ms = 0) {
   await new Promise(resolve => setTimeout(resolve, ms))
   for (let index = 0; index < 5; index += 1) await Promise.resolve()
@@ -210,6 +234,8 @@ test('R3-07 a stale read cannot overwrite a newer login action result', async ()
   await flush()
   assert.equal(calls.length, 1)
 
+  calls[0].resolve({ ok: true, json: async () => ({ phase: 'signed-out' }) })
+  await flush()
   const signIn = findButton(view.tree, text => text.includes('sign-in'))
   assert.notEqual(signIn, undefined, `no sign-in button in ${flattenText(view.tree)}`)
   signIn.props.onClick()
@@ -223,7 +249,7 @@ test('R3-07 a stale read cannot overwrite a newer login action result', async ()
   assert.match(flattenText(view.tree), /ABCD/u)
 
   // ...then the older GET arrives late and must be ignored.
-  calls[0].resolve({ ok: true, json: async () => ({ phase: 'signed-out' }) })
+  calls[1].resolve({ ok: true, json: async () => ({ phase: 'signed-out' }) })
   await flush()
   assert.match(flattenText(view.tree), /ABCD/u, 'a stale read overwrote the login action')
   view.unmount()
@@ -291,8 +317,9 @@ test('R3-05 the dock prefers authorization over a quota-exhausted percentage', a
   })
   await flush()
   const text = flattenText(view.tree)
-  assert.match(text, /dock-sign-in/u, `dock hid the sign-in action: ${text}`)
+  assert.match(text, /reading-credit/u, `an unverified grant was treated as a login failure: ${text}`)
   assert.equal(text.includes('quota-exhausted'), false)
+  assert.equal(text.includes('dock-sign-in'), false)
   view.unmount()
 })
 
@@ -315,6 +342,57 @@ test('the login card renders the device code and never a token', async () => {
   assert.match(text, /WXYZ-1234/u)
   assert.equal(text.includes('secret-access'), false)
   assert.equal(text.includes('secret-refresh'), false)
+  view.unmount()
+})
+
+test('UX-P1 a fresh mount stays checking until the server answers and never offers login first', async () => {
+  const timers = manualTimers()
+  const { calls, fetchImpl } = controlledFetch()
+  const { runtime, registered, ctx } = await loadModule({ timers, fetchImpl })
+  const QuotaDock = registered.get('conversation.composer.dock')
+  const view = runtime.mount(QuotaDock, { t: key => key, app: ctx, sessionId: 's1' })
+  await flush()
+  const before = flattenText(view.tree)
+  assert.equal(calls.length, 1)
+  assert.equal(before.includes('dock-sign-in'), false, `login was shown before any server evidence: ${before}`)
+  assert.match(before, /checking/u, `the dock had no neutral checking state: ${before}`)
+  calls[0].resolve({
+    ok: true,
+    json: async () => ({ phase: 'signed-in', remainingPercent: 99, usedPercent: 1 }),
+  })
+  await flush()
+  const after = flattenText(view.tree)
+  assert.match(after, /remaining/u, `credit did not appear after the first status: ${after}`)
+  assert.equal(after.includes('dock-sign-in'), false)
+  view.unmount()
+})
+
+test('UX-P1 checking polls again within 2s instead of waiting out the 60s credit timer', async () => {
+  const timers = manualTimers()
+  const { calls, fetchImpl } = controlledFetch()
+  const { runtime, registered, ctx } = await loadModule({ timers, fetchImpl })
+  const QuotaDock = registered.get('conversation.composer.dock')
+  const view = runtime.mount(QuotaDock, { t: key => key, app: ctx, sessionId: 's1' })
+  await flush()
+  calls[0].resolve({ ok: true, json: async () => ({ phase: 'checking' }) })
+  await flush()
+  const scheduled = timers.pending.map(entry => entry.ms)
+  assert.equal(scheduled.some(ms => ms > 0 && ms <= 2000), true, `no short poll was scheduled: ${scheduled.join(',')}`)
+  assert.equal(scheduled.includes(60000), false, `checking kept the 60s credit timer: ${scheduled.join(',')}`)
+  view.unmount()
+})
+
+test('UX-P1 an authoritative signed-out status is the only path to the login action', async () => {
+  const timers = frozenTimers()
+  const { calls, fetchImpl } = controlledFetch()
+  const { runtime, registered, ctx } = await loadModule({ timers, fetchImpl })
+  const QuotaDock = registered.get('conversation.composer.dock')
+  const view = runtime.mount(QuotaDock, { t: key => key, app: ctx, sessionId: 's1' })
+  await flush()
+  calls[0].resolve({ ok: true, json: async () => ({ phase: 'signed-out' }) })
+  await flush()
+  const text = flattenText(view.tree)
+  assert.match(text, /dock-sign-in/u, `an authoritative signed-out state hid login: ${text}`)
   view.unmount()
 })
 

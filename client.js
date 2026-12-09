@@ -13,6 +13,8 @@ window.__ModuleLoader__.load({
       'signing-in': 'Starting…',
       waiting: 'Confirm this code on the authorization page.',
       'dock-waiting': 'Confirm the SuperGrok code in Models settings.',
+      checking: 'Checking the saved sign-in…',
+      'reading-credit': 'Signed in · reading credit',
       open: 'Open authorization page',
       copy: 'Copy code',
       copied: 'Copied',
@@ -37,6 +39,8 @@ window.__ModuleLoader__.load({
       'signing-in': '正在开始…',
       waiting: '在授权页面确认这个设备码。',
       'dock-waiting': '请到模型设置页确认 SuperGrok 设备码。',
+      checking: '正在确认已保存的登录…',
+      'reading-credit': '已登录 · 读取额度中',
       open: '打开授权页面',
       copy: '复制设备码',
       copied: '已复制',
@@ -66,7 +70,7 @@ window.__ModuleLoader__.load({
     }
 
     function useAccount(pollMs, active = true) {
-      const [status, setStatus] = useState({ phase: 'signed-out' })
+      const [status, setStatus] = useState({ phase: 'checking' })
       const [busy, setBusy] = useState(false)
       const [failed, setFailed] = useState(false)
       const statusRef = React.useRef(status)
@@ -76,6 +80,7 @@ window.__ModuleLoader__.load({
       // action result.
       const issued = React.useRef(0)
       const applied = React.useRef(0)
+      const pollRef = React.useRef({ stopped: true, timer: 0, read() {}, schedule() {} })
       statusRef.current = status
       const apply = body => {
         statusRef.current = body
@@ -83,8 +88,8 @@ window.__ModuleLoader__.load({
       }
       useEffect(() => {
         if (!active) return undefined
-        let stopped = false
-        let timer = 0
+        const poll = pollRef.current
+        poll.stopped = false
         const noteMiss = () => {
           // A transport failure is not an authorization error: keep the phase
           // the server last reported and surface the failure separately.
@@ -96,18 +101,19 @@ window.__ModuleLoader__.load({
           if (misses.current < 3) return
           setFailed(true)
         }
-        const schedule = () => {
+        poll.schedule = () => {
           const current = statusRef.current
           const waiting = current.phase === 'waiting'
+          const checking = current.phase === 'checking' || current.phase === 'unverified'
           const used = typeof current.usedPercent === 'number' ? current.usedPercent : 0
-          timer = window.setTimeout(read, waiting ? 2000 : used >= 80 ? 30000 : pollMs)
+          poll.timer = window.setTimeout(poll.read, waiting || checking ? 2000 : used >= 80 ? 30000 : pollMs)
         }
-        const read = () => {
+        poll.read = () => {
           const ticket = ++issued.current
           fetch(accountUrl('', '?refresh=1'), { headers: { accept: 'application/json' } })
             .then(response => response.json().then(body => ({ ok: response.ok, body })).catch(() => null))
             .then(result => {
-              if (stopped || result === null) return noteMiss()
+              if (poll.stopped || result === null) return noteMiss()
               const body = result.body
               if (result.ok && body && typeof body.phase === 'string') {
                 if (ticket < applied.current) return
@@ -119,11 +125,11 @@ window.__ModuleLoader__.load({
               }
               noteMiss()
             })
-            .catch(() => { if (!stopped) noteMiss() })
-            .finally(() => { if (!stopped) schedule() })
+            .catch(() => { if (!poll.stopped) noteMiss() })
+            .finally(() => { if (!poll.stopped) poll.schedule() })
         }
-        read()
-        return () => { stopped = true; window.clearTimeout(timer) }
+        poll.read()
+        return () => { poll.stopped = true; window.clearTimeout(poll.timer) }
       }, [active, pollMs])
       const post = path => {
         const ticket = ++issued.current
@@ -143,7 +149,14 @@ window.__ModuleLoader__.load({
             setFailed(!result.ok)
           })
           .catch(() => setFailed(true))
-          .finally(() => setBusy(false))
+          .finally(() => {
+            setBusy(false)
+            const poll = pollRef.current
+            if (!poll.stopped) {
+              window.clearTimeout(poll.timer)
+              poll.schedule()
+            }
+          })
       }
       return { status, busy, failed, post }
     }
@@ -204,6 +217,8 @@ window.__ModuleLoader__.load({
             onClick: () => post('/login'),
           }, busy ? t('signing-in') : t('reauthorize-action')),
         )
+      } else if (phase === 'checking' || phase === 'unverified') {
+        children.push(h('p', { key: 'hint', style: hintStyle() }, t(phase === 'unverified' ? 'reading-credit' : 'checking')))
       } else if (phase === 'signed-in') {
         const detail = percent === ''
           ? (status.usageUnavailable ? t('usage-unavailable') : '')
@@ -262,8 +277,10 @@ window.__ModuleLoader__.load({
       // its sign-in action even when a stale percentage is still present.
       const needsAction = status.reauthorizationRequired === true
         || status.phase === 'signed-out'
-        || status.phase === 'unverified'
         || status.phase === 'error'
+      if (status.phase === 'checking' || status.phase === 'unverified') {
+        return h('span', { role: 'status', style: dockStyle() }, t(status.phase === 'unverified' ? 'reading-credit' : 'checking'))
+      }
       if (needsAction) {
         return h('button', {
           type: 'button', style: { ...dockStyle(), cursor: 'pointer' },
