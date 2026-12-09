@@ -94,7 +94,10 @@ export async function startAccountHost(options = {}) {
         interval: 1,
       })
     }
-    if (request.url.startsWith('/oauth2/token')) return auth(request, body, response, providerState)
+    if (request.url.startsWith('/oauth2/token')) {
+      counts.token += 1
+      return auth(request, body, response, providerState)
+    }
     json(response, 404, { error: 'not_found' })
   })
   try {
@@ -152,6 +155,7 @@ export async function startAccountHost(options = {}) {
     } else {
       await new Promise(resolve => setTimeout(resolve, 30))
     }
+    const startup = { ...counts }
     for (const key of Object.keys(counts)) counts[key] = 0
     const call = async (path, init = {}) => {
       const url = new URL(path, 'http://127.0.0.1')
@@ -169,6 +173,7 @@ export async function startAccountHost(options = {}) {
       home,
       routes,
       counts,
+      startup,
       providerBase,
       authBase,
       get: (path = '') => call(`/api/llm-xai-oauth/account${path}`),

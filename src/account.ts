@@ -89,7 +89,7 @@ export interface CreditReadOutcome {
 
 export interface AccountReader {
   loadTokens(config: OAuthConfig): Promise<StoredTokens | null>
-  accessToken(config: OAuthConfig): Promise<string>
+  accessToken(config: OAuthConfig, signal?: AbortSignal): Promise<string>
   /** Force one refresh after the provider rejected this exact access token. */
   refreshAfterUnauthorized(config: OAuthConfig, rejectedAccessToken?: string): Promise<string>
   startDevice(config: OAuthConfig, signal?: AbortSignal): Promise<DeviceCode>
@@ -108,7 +108,7 @@ export interface AccountReader {
 export function liveAccountReader(): AccountReader {
   return {
     loadTokens: config => loadStoredTokens(config),
-    accessToken: config => getAccessToken(config),
+    accessToken: (config, signal) => getAccessToken(config, signal),
     refreshAfterUnauthorized: (config, rejectedAccessToken) => refreshAccessTokenAfterUnauthorized(config, rejectedAccessToken),
     startDevice: (config, signal) => startDeviceAuth(config, signal),
     pollDevice: (config, device, signal) => pollDeviceAuth(config, device, signal),
@@ -320,6 +320,14 @@ export class AccountSession {
   private deniedGeneration = ''
   /** Earliest instant for the next automatic check after a failure. */
   private nextAttemptAt = 0
+  /** Consecutive failed checks; reset on success or a new generation. */
+  private failureCount = 0
+  /** A provider Retry-After that even an explicit retry must honor. */
+  private providerCooldownUntil = 0
+  /** Generation the cooldown belongs to; a new grant starts clean. */
+  private cooldownGeneration = ''
+  /** The last token read failed without proving the file is absent. */
+  private storeUnreadable = false
   private retryAfterMs: number | undefined
   private reauthorizationRequired = false
   /** Generation the retirement latch describes; a new generation clears it. */
@@ -348,14 +356,26 @@ export class AccountSession {
    */
   async status(refresh = false, retry = false): Promise<PublicAccountStatus> {
     const tokens = await this.loadTokens()
+    if (tokens === null) {
+      if (this.storeUnreadable) return this.view()
+      await this.refreshPresence(tokens)
+      return this.view()
+    }
+    // A provider cooldown is authoritative for every caller, including an
+    // explicit retry and a refresh-due grant. Nothing upstream runs until it ends.
+    if (Date.now() < this.providerCooldownUntil && this.cooldownGeneration === tokens.accessToken) {
+      return this.view()
+    }
+    if (!retry && this.checkFailed && Date.now() < this.nextAttemptAt && this.cooldownGeneration === tokens.accessToken) {
+      return this.view()
+    }
     await this.refreshPresence(tokens)
-    if (tokens === null) return this.view()
     if (this.reauthorizationRequired && !retry) return this.view()
     if (retry) return this.readUsage(true)
     if (refresh || this.signedIn || this.verifiedGeneration !== this.currentGeneration) {
-      // A signed-in session with a credit read already running answers at once:
-      // the page can show "reading credit" without holding the route open.
-      if (this.signedIn && this.usageFlight !== undefined) return this.view()
+      if (this.signedIn && this.usageFlight !== undefined && this.usageFlightGeneration === this.currentGeneration) {
+        return this.view()
+      }
       return this.readUsage(false)
     }
     return this.view()
@@ -418,12 +438,14 @@ export class AccountSession {
    * generation, and a failure never advances the freshness clock.
    */
   private async readUsage(force: boolean): Promise<PublicAccountStatus> {
-    if (!force && this.usageFlight !== undefined) return this.usageFlight
-    if (!force && this.checkFailed && Date.now() < this.nextAttemptAt) return this.view()
-    if (!force && this.usageFailure && Date.now() < this.nextAttemptAt) return this.view()
-    const flight = this.readUsageOnce(force)
+    const generation = this.currentGeneration
+    if (this.usageFlight !== undefined && this.usageFlightGeneration === generation) return this.usageFlight
+    if (!force && this.checkFailed && Date.now() < this.nextAttemptAt && this.cooldownGeneration === generation) {
+      return this.view()
+    }
+    const flight = this.readUsageOnce(force, generation)
     this.usageFlight = flight
-    this.usageFlightGeneration = this.currentGeneration
+    this.usageFlightGeneration = generation
     void flight.finally(() => {
       if (this.usageFlight === flight) {
         this.usageFlight = undefined
@@ -433,7 +455,7 @@ export class AccountSession {
     return flight
   }
 
-  private async readUsageOnce(force: boolean): Promise<PublicAccountStatus> {
+  private async readUsageOnce(force: boolean, startedFor: string): Promise<PublicAccountStatus> {
     const epoch = ++this.usageEpoch
     const stored = await this.loadTokens()
     if (stored === null) return this.view()
@@ -458,16 +480,18 @@ export class AccountSession {
     try {
       const result = await this.readCreditsWithRefresh()
       effective = result.token
-      if (epoch !== this.usageEpoch) return this.view()
+      if (epoch !== this.usageEpoch || this.currentGeneration !== startedFor) return this.view()
       const current = await this.loadTokens()
-      // Commit only while the newest request still sees exactly the generation
-      // this read used; a third generation means a newer login won.
+      // Re-check after the awaited store read: a newer generation may have won.
+      if (epoch !== this.usageEpoch || this.currentGeneration !== startedFor) return this.view()
       if (current === null || current.accessToken !== effective) return this.view()
       // A retirement that happened during this same read is authoritative and
       // must not be undone by an earlier success in this call.
       if (this.reauthorizationRequired) return this.view()
       this.checkFailed = false
+      this.failureCount = 0
       this.nextAttemptAt = 0
+      this.providerCooldownUntil = 0
       this.retryAfterMs = undefined
       if (!result.accepted) {
         // The credential was not accepted as proof of authorization. Keep a
@@ -482,7 +506,7 @@ export class AccountSession {
         } else {
           this.signedIn = false
         }
-        this.scheduleRetry(result.retryAfterMs)
+        this.scheduleRetry(result.retryAfterMs, effective)
         return this.view()
       }
       // Authoritative: the server accepted this exact generation.
@@ -497,7 +521,7 @@ export class AccountSession {
         // Accepted credential, unusable quota payload: signed in, quota unknown.
         this.usageFailure = true
         this.issue = 'temporary-unavailable'
-        this.scheduleRetry(result.retryAfterMs)
+        this.scheduleRetry(result.retryAfterMs, effective)
         return this.view()
       }
       this.usage = result.snapshot
@@ -509,8 +533,9 @@ export class AccountSession {
         : this.issue === 'refresh-succeeded' ? 'refresh-succeeded' : undefined
       if (result.snapshot.plan !== null) this.plan = result.snapshot.plan
     } catch (error) {
-      if (epoch !== this.usageEpoch) return this.view()
+      if (epoch !== this.usageEpoch || this.currentGeneration !== startedFor) return this.view()
       const latest = await this.loadTokens()
+      if (epoch !== this.usageEpoch || this.currentGeneration !== startedFor) return this.view()
       const issue = classifyAccountIssue(error)
       const target = accessDeniedGeneration(error) ?? generation
       if (issue === 'refresh-rejected') {
@@ -539,7 +564,7 @@ export class AccountSession {
       this.issue = issue
       this.usageFailure = true
       this.checkFailed = true
-      this.scheduleRetry(errorRetryAfterMs(error))
+      this.scheduleRetry(errorRetryAfterMs(error), generation)
       if (isAccessDenied(error)) {
         // An explicit refusal ends the verified claim for the generation that
         // was actually refused, without deleting the recoverable credential.
@@ -563,12 +588,19 @@ export class AccountSession {
     return this.view()
   }
 
-  private scheduleRetry(retryAfterMs: number | undefined): void {
-    this.retryAfterMs = retryAfterMs
-    const attempt = Math.max(1, this.checkFailed ? 1 : 1)
-    void attempt
-    const delay = retryAfterMs ?? Math.min(RETRY_MAX_MS, RETRY_BASE_MS)
-    this.nextAttemptAt = Date.now() + delay
+  private scheduleRetry(retryAfterMs: number | undefined, generation: string): void {
+    this.failureCount = Math.min(this.failureCount + 1, 6)
+    this.cooldownGeneration = generation
+    const local = Math.min(RETRY_MAX_MS, RETRY_BASE_MS * 2 ** (this.failureCount - 1))
+    if (retryAfterMs !== undefined) {
+      this.retryAfterMs = retryAfterMs
+      this.providerCooldownUntil = Date.now() + retryAfterMs
+      this.nextAttemptAt = this.providerCooldownUntil
+      return
+    }
+    this.retryAfterMs = undefined
+    this.providerCooldownUntil = 0
+    this.nextAttemptAt = Date.now() + local
   }
 
   /**
@@ -669,8 +701,14 @@ export class AccountSession {
 
   private async loadTokens(): Promise<StoredTokens | null> {
     try {
-      return await this.reader.loadTokens(this.config)
+      const tokens = await this.reader.loadTokens(this.config)
+      this.storeUnreadable = false
+      return tokens
     } catch {
+      // A read error is not proof the file is gone. Keep the last evidence and
+      // say the check failed, instead of deleting a login that is still there.
+      this.storeUnreadable = true
+      this.checkFailed = true
       return null
     }
   }
@@ -721,7 +759,9 @@ export class AccountSession {
       this.issue = undefined
       this.usageFailure = false
       this.checkFailed = false
+      this.failureCount = 0
       this.nextAttemptAt = 0
+      this.providerCooldownUntil = 0
       this.retryAfterMs = undefined
       if (this.verifiedGeneration !== generation) this.signedIn = false
     }
@@ -743,13 +783,20 @@ export class AccountSession {
       return
     }
     if (freshness === 'refresh-due') {
+      if (Date.now() < this.providerCooldownUntil && this.cooldownGeneration === generation) return
+      if (this.checkFailed && Date.now() < this.nextAttemptAt && this.cooldownGeneration === generation) return
+      const controller = new AbortController()
+      const timer = setTimeout(() => controller.abort(), CREDIT_READ_TIMEOUT_MS)
       try {
-        const token = await this.reader.accessToken(this.config)
+        const token = await this.reader.accessToken(this.config, controller.signal)
         // A successful refresh is server evidence for the rotated generation.
         this.currentGeneration = token
         this.verifiedGeneration = token
         this.signedIn = true
         this.checkFailed = false
+        this.failureCount = 0
+        this.nextAttemptAt = 0
+        this.providerCooldownUntil = 0
         this.reauthorizationRequired = false
         this.reauthGeneration = ''
         this.issue = 'refresh-succeeded'
@@ -765,8 +812,10 @@ export class AccountSession {
           this.signedIn = false
           this.checkFailed = true
           this.issue = classifyAccountIssue(error)
-          this.scheduleRetry(errorRetryAfterMs(error))
+          this.scheduleRetry(errorRetryAfterMs(error), this.currentGeneration)
         }
+      } finally {
+        clearTimeout(timer)
       }
       return
     }

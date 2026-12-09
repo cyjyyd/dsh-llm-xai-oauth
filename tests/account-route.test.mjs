@@ -245,6 +245,85 @@ test('R2 routes: after a grant the passive GET reports reading-credit, then the 
   }
 })
 
+function refreshDue() {
+  return {
+    access_token: 'due-access',
+    refresh_token: 'due-refresh',
+    expires_at: Date.now() - 1000,
+  }
+}
+
+test('R2.1 routes: a refresh 429 cooldown blocks passive polls and a manual retry', async () => {
+  let tokenCalls = 0
+  const host = await startAccountHost({
+    token: refreshDue(),
+    auth: (_request, body, response) => {
+      if (!body.includes('grant_type=refresh_token')) return json(response, 400, { error: 'unexpected' })
+      tokenCalls += 1
+      if (tokenCalls === 1) return json(response, 200, { access_token: 'due-access', refresh_token: 'due-refresh', expires_in: 1 })
+      return json(response, 429, { error: 'rate_limited' }, { 'retry-after': '30' })
+    },
+  })
+  try {
+    const first = await host.get()
+    assert.equal(first.body.phase, 'unverified', JSON.stringify(first.body))
+    assert.equal(first.body.retryAfterMs, 30000)
+    assert.equal(host.startup.token >= 1, true, `startup verification made ${host.startup.token} token calls`)
+    const afterStartup = host.counts.token
+    assert.equal(afterStartup, 1, `the account refresh made ${afterStartup} token calls`)
+    await host.get()
+    await host.get()
+    const manual = await host.get('?refresh=1&retry=1')
+    assert.equal(manual.body.phase, 'unverified')
+    assert.equal(host.counts.token, afterStartup, 'a cooldown poll refreshed again')
+    assert.equal(host.counts.device, 0)
+  } finally {
+    await host.close()
+  }
+})
+
+test('R2.1 routes: a parked credit read for A does not answer or commit B', async () => {
+  const waiters = []
+  const release = () => { while (waiters.length > 0) waiters.shift()() }
+  let billingCalls = 0
+  const host = await startAccountHost({
+    token: usable(),
+    billing: async (request, response) => {
+      billingCalls += 1
+      const token = String(request.headers.authorization ?? '')
+      if (token === 'Bearer synthetic-access') {
+        await new Promise(resolve => waiters.push(resolve))
+        return json(response, 200, { config: { creditUsagePercent: 10 } })
+      }
+      return json(response, 200, { config: { creditUsagePercent: 1 } })
+    },
+  })
+  try {
+    for (let attempt = 0; attempt < 100 && waiters.length === 0; attempt += 1) await delay(10)
+    release()
+    await delay(50)
+    billingCalls = 0
+    const parked = host.get()
+    for (let attempt = 0; attempt < 100 && billingCalls === 0; attempt += 1) await delay(10)
+    assert.equal(billingCalls, 1)
+    const authFile = join(host.home, '.grok-bridge', 'auth.json')
+    await writeFile(authFile, JSON.stringify({
+      access_token: 'B-access', refresh_token: null, expires_at: Date.now() + 3_600_000,
+    }))
+    const next = await host.get()
+    assert.equal(next.body.phase, 'signed-in', JSON.stringify(next.body))
+    assert.equal(next.body.remainingPercent, 99)
+    release()
+    const stale = await parked
+    assert.notEqual(stale.body.remainingPercent, 90, 'the parked A read committed over B')
+    const after = await host.get()
+    assert.equal(after.body.remainingPercent, 99, JSON.stringify(after.body))
+  } finally {
+    release()
+    await host.close()
+  }
+})
+
 test('R2 routes: the login POST starts one grant and never auto-logs-in afterwards', async () => {
   const host = await startAccountHost({
     token: null,
