@@ -649,9 +649,10 @@ test('R2.1 a late GET cannot schedule a timer after a newer read started', async
     if (calls.length === 0) {
       calls.push({ settled: true })
       const response = Promise.resolve({ ok: true, json: async () => ({ phase: 'checking' }) })
-      const original = response.finally.bind(response)
-      response.finally = callback => original(() => tail.then(callback))
-      return response
+      const chained = response.then(value => value)
+      const original = chained.finally.bind(chained)
+      chained.finally = callback => original(() => tail.then(callback))
+      return chained
     }
     return new Promise((resolve, reject) => {
       calls.push({ resolve, reject, settled: false })

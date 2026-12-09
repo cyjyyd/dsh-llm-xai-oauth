@@ -85,6 +85,7 @@ window.__ModuleLoader__.load({
       const applied = React.useRef(0)
       const pollRef = React.useRef(null)
       const mountGeneration = React.useRef(0)
+      const busyGeneration = React.useRef(0)
       statusRef.current = status
       const apply = body => {
         statusRef.current = body
@@ -99,6 +100,7 @@ window.__ModuleLoader__.load({
         let failures = 0
         let shortPolls = 0
         const state = { stopped: false, generation: ++mountGeneration.current }
+        if (busyGeneration.current !== state.generation) setBusy(false)
         pollRef.current = state
         const isCurrent = () => !stopped && pollRef.current === state
         const clearTimer = () => {
@@ -161,7 +163,7 @@ window.__ModuleLoader__.load({
                 setFailed(true)
                 return
               }
-              failures = 0
+              if (result.body.phase !== 'unverified') failures = 0
               if (ticket < applied.current) return
               applied.current = ticket
               apply(result.body)
@@ -194,6 +196,7 @@ window.__ModuleLoader__.load({
         const ticket = ++issued.current
         const state = pollRef.current
         const generation = state === null ? -1 : state.generation
+        busyGeneration.current = generation
         setBusy(true)
         setFailed(false)
         fetch(accountUrl(path), {
@@ -285,8 +288,15 @@ window.__ModuleLoader__.load({
           }, busy ? t('signing-in') : t('reauthorize-action')),
         )
       } else if (phase === 'checking') {
-        // Local state only: nothing is claimed and nothing is offered yet.
-        children.push(h('p', { key: 'hint', style: hintStyle() }, t('checking')))
+        // A transport loss while the first check is pending is a failed check,
+        // not an endless spinner and not a login.
+        children.push(h('p', { key: 'hint', style: hintStyle() }, failed ? t('verify-failed') : t('checking')))
+        if (failed) {
+          children.push(h('button', {
+            key: 'check', type: 'button', style: buttonStyle(true), disabled: busy,
+            onClick: () => retry(),
+          }, t('retry-check')))
+        }
       } else if (phase === 'reading-credit') {
         // The server accepted the grant; the quota read is still pending.
         children.push(h('p', { key: 'hint', style: hintStyle() }, t('reading-credit')))
@@ -379,7 +389,12 @@ window.__ModuleLoader__.load({
       }
       // No server answer yet: neutral, never a login prompt.
       if (status.phase === 'checking') {
-        return h('span', { role: 'status', style: dockStyle() }, failed ? t('verify-failed') : t('checking'))
+        return failed
+          ? h('button', {
+            type: 'button', style: { ...dockStyle(), cursor: 'pointer' },
+            onClick: () => retry(),
+          }, `${t('verify-failed')} ${t('retry-check')}`)
+          : h('span', { role: 'status', style: dockStyle() }, t('checking'))
       }
       // Server accepted the grant; the quota read is still in flight.
       if (status.phase === 'reading-credit') {
