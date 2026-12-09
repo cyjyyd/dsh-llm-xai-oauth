@@ -84,6 +84,7 @@ window.__ModuleLoader__.load({
       const issued = React.useRef(0)
       const applied = React.useRef(0)
       const pollRef = React.useRef(null)
+      const mountGeneration = React.useRef(0)
       statusRef.current = status
       const apply = body => {
         statusRef.current = body
@@ -94,9 +95,10 @@ window.__ModuleLoader__.load({
         let stopped = false
         let timer = 0
         let controller = null
+        let readToken = 0
         let failures = 0
         let shortPolls = 0
-        const state = { stopped: false }
+        const state = { stopped: false, generation: ++mountGeneration.current }
         pollRef.current = state
         const isCurrent = () => !stopped && pollRef.current === state
         const clearTimer = () => {
@@ -118,7 +120,8 @@ window.__ModuleLoader__.load({
           if (!isCurrent()) return
           timer = window.setTimeout(() => { timer = 0; runRead(false) }, Math.max(250, ms))
         }
-        const delayFor = body => {
+        const delayFor = (body, failed) => {
+          if (failed) return Math.min(30000, 5000 * 2 ** Math.min(failures, 3))
           if (body.phase === 'waiting') return 2000
           if (body.phase === 'checking' || body.phase === 'reading-credit') {
             // Bounded: a short poll only while real progress is pending.
@@ -143,16 +146,18 @@ window.__ModuleLoader__.load({
           if (!isCurrent()) return
           abortRead()
           const ticket = ++issued.current
+          const token = ++readToken
           const attempt = new AbortController()
           controller = attempt
+          let failed = false
           const url = manual ? accountUrl('', '?refresh=1&retry=1') : accountUrl('')
           fetch(url, { headers: { accept: 'application/json' }, signal: attempt.signal })
             .then(response => response.json().then(body => ({ ok: response.ok, body })).catch(() => null))
             .then(result => {
-              if (!isCurrent() || attempt.signal.aborted) return
-              controller = null
+              if (!isCurrent() || token !== readToken || attempt.signal.aborted) return
               if (result === null || !result.ok || !result.body || typeof result.body.phase !== 'string') {
                 failures += 1
+                failed = true
                 setFailed(true)
                 return
               }
@@ -163,16 +168,19 @@ window.__ModuleLoader__.load({
               setFailed(false)
             })
             .catch(() => {
-              if (!isCurrent() || attempt.signal.aborted) return
-              controller = null
+              if (!isCurrent() || token !== readToken || attempt.signal.aborted) return
               failures += 1
+              failed = true
               setFailed(true)
             })
-            .finally(() => { if (isCurrent()) setTimer(delayFor(statusRef.current)) })
+            .finally(() => {
+              if (controller === attempt) controller = null
+              if (isCurrent() && token === readToken) setTimer(delayFor(statusRef.current, failed))
+            })
         }
         Object.assign(state, {
           retry: () => { failures = 0; shortPolls = 0; clearTimer(); runRead(true) },
-          reschedule: () => setTimer(delayFor(statusRef.current)),
+          reschedule: () => setTimer(delayFor(statusRef.current, false)),
         })
         runRead(false)
         return () => {
@@ -184,6 +192,8 @@ window.__ModuleLoader__.load({
       }, [active, pollMs])
       const post = path => {
         const ticket = ++issued.current
+        const state = pollRef.current
+        const generation = state === null ? -1 : state.generation
         setBusy(true)
         setFailed(false)
         fetch(accountUrl(path), {
@@ -193,17 +203,22 @@ window.__ModuleLoader__.load({
         })
           .then(response => response.json().then(body => ({ ok: response.ok, body })))
           .then(result => {
-            // A user action outranks every read that was in flight before it.
+            const current = pollRef.current
+            if (current === null || current.generation !== generation) return
             if (ticket < applied.current) return
             applied.current = ticket
             if (result.body && typeof result.body.phase === 'string') apply(result.body)
             setFailed(!result.ok)
           })
-          .catch(() => setFailed(true))
+          .catch(() => {
+            const current = pollRef.current
+            if (current !== null && current.generation === generation) setFailed(true)
+          })
           .finally(() => {
+            const current = pollRef.current
+            if (current === null || current.generation !== generation) return
             setBusy(false)
-            const state = pollRef.current
-            if (state !== null && !state.stopped) state.reschedule()
+            current.reschedule()
           })
       }
       const retry = () => {
@@ -314,7 +329,7 @@ window.__ModuleLoader__.load({
         )
       } else {
         children.push(
-          h('p', { key: 'hint', style: hintStyle() }, failed ? t('login-failed') : phase === 'error' && status.message ? status.message : t('signed-out')),
+          h('p', { key: 'hint', style: hintStyle() }, failed && phase === 'checking' ? t('verify-failed') : failed ? t('login-failed') : phase === 'error' && status.message ? status.message : t('signed-out')),
           h('button', {
             key: 'start', type: 'button', style: buttonStyle(true), disabled: busy,
             onClick: () => post('/login'),
@@ -346,7 +361,7 @@ window.__ModuleLoader__.load({
 
     function QuotaDock({ t, app, sessionId }) {
       const grokSelected = useGrokRoute(app, sessionId)
-      const { status, post, retry } = useAccount(60000, grokSelected)
+      const { status, failed, post, retry } = useAccount(60000, grokSelected)
       if (!grokSelected) return null
       // A failed read leaves the last snapshot for context, but a stale percentage
       // must never be rendered as the current one.
@@ -364,7 +379,7 @@ window.__ModuleLoader__.load({
       }
       // No server answer yet: neutral, never a login prompt.
       if (status.phase === 'checking') {
-        return h('span', { role: 'status', style: dockStyle() }, t('checking'))
+        return h('span', { role: 'status', style: dockStyle() }, failed ? t('verify-failed') : t('checking'))
       }
       // Server accepted the grant; the quota read is still in flight.
       if (status.phase === 'reading-credit') {

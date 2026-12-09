@@ -620,6 +620,62 @@ test('R2-03 client + registered route: a completed grant becomes credit without 
   }
 })
 
+test('R2.1 a transport failure while checking is shown and backs off', async () => {
+  const timers = manualTimers()
+  const { calls, fetchImpl } = controlledFetch()
+  const { runtime, registered, ctx } = await loadModule({ timers, fetchImpl })
+  const QuotaDock = registered.get('conversation.composer.dock')
+  const view = runtime.mount(QuotaDock, { t: key => key, app: ctx, sessionId: 's1' })
+  await flush()
+  calls[0].reject(new Error('ECONNRESET'))
+  await flush()
+  const text = flattenText(view.tree)
+  assert.match(text, /verify-failed/u, `a transport failure stayed a spinner: ${text}`)
+  assert.equal(text.includes('dock-sign-in'), false)
+  assert.equal(lastDelay(timers) >= 5000, true, `transport failure retried after ${lastDelay(timers)}ms`)
+  await tick(timers)
+  calls.at(-1).resolve({ ok: true, json: async () => ({ phase: 'signed-in', remainingPercent: 99, usedPercent: 1 }) })
+  await flush()
+  assert.match(flattenText(view.tree), /remaining/u)
+  view.unmount()
+})
+
+test('R2.1 a late GET cannot schedule a timer after a newer read started', async () => {
+  const timers = manualTimers()
+  const calls = []
+  let releaseTail
+  const tail = new Promise(resolve => { releaseTail = resolve })
+  const fetchImpl = () => {
+    if (calls.length === 0) {
+      calls.push({ settled: true })
+      const response = Promise.resolve({ ok: true, json: async () => ({ phase: 'checking' }) })
+      const original = response.finally.bind(response)
+      response.finally = callback => original(() => tail.then(callback))
+      return response
+    }
+    return new Promise((resolve, reject) => {
+      calls.push({ resolve, reject, settled: false })
+    })
+  }
+  const { runtime, registered } = await loadModule({ timers, fetchImpl })
+  const LoginCard = registered.get('settings.models.footer')
+  const view = runtime.mount(LoginCard, { t: key => key })
+  await flush()
+  assert.equal(timers.pending.length, 1, 'the first answer did not schedule the next poll')
+  const started = calls.length
+  timers.pending.shift().fn()
+  await flush()
+  assert.equal(calls.length, started + 1, 'the tick did not start the newer read')
+  releaseTail()
+  await flush()
+  assert.equal(timers.pending.length, 0, 'the stale completion scheduled over the newer read')
+  calls.at(-1).resolve({ ok: true, json: async () => ({ phase: 'signed-out' }) })
+  await flush()
+  assert.match(flattenText(view.tree), /sign-in/u)
+  assert.equal(timers.pending.length, 1)
+  view.unmount()
+})
+
 test('R4-D the dock does not render a stale percentage when the read failed', async () => {
   const timers = frozenTimers()
   const { calls, fetchImpl } = controlledFetch()
