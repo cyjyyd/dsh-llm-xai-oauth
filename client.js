@@ -122,6 +122,7 @@ window.__ModuleLoader__.load({
       const applied = React.useRef(0)
       const pollRef = React.useRef(null)
       const mountGeneration = React.useRef(0)
+      const busyGeneration = React.useRef(0)
       statusRef.current = status
       const apply = body => {
         statusRef.current = body
@@ -136,6 +137,7 @@ window.__ModuleLoader__.load({
         let failures = 0
         let shortPolls = 0
         const state = { stopped: false, generation: ++mountGeneration.current }
+        if (busyGeneration.current !== state.generation) setBusy(false)
         pollRef.current = state
         const isCurrent = () => !stopped && pollRef.current === state
         const clearTimer = () => {
@@ -198,7 +200,7 @@ window.__ModuleLoader__.load({
                 setFailed(true)
                 return
               }
-              failures = 0
+              if (result.body.phase !== 'unverified') failures = 0
               if (ticket < applied.current) return
               applied.current = ticket
               apply(result.body)
@@ -231,6 +233,7 @@ window.__ModuleLoader__.load({
         const ticket = ++issued.current
         const state = pollRef.current
         const generation = state === null ? -1 : state.generation
+        busyGeneration.current = generation
         setBusy(true)
         setFailed(false)
         fetch(accountUrl(path), {
@@ -322,7 +325,13 @@ window.__ModuleLoader__.load({
           }, busy ? t('signing-in') : t('reauthorize-action')),
         )
       } else if (phase === 'checking') {
-        children.push(h('p', { key: 'hint', style: hintStyle() }, t('checking')))
+        children.push(h('p', { key: 'hint', style: hintStyle() }, failed ? t('verify-failed') : t('checking')))
+        if (failed) {
+          children.push(h('button', {
+            key: 'check', type: 'button', style: buttonStyle(true), disabled: busy,
+            onClick: () => retry(),
+          }, t('retry-check')))
+        }
       } else if (phase === 'reading-credit') {
         children.push(h('p', { key: 'hint', style: hintStyle() }, t('reading-credit')))
       } else if (phase === 'unverified') {
@@ -462,7 +471,7 @@ window.__ModuleLoader__.load({
           'aria-haspopup': 'dialog', 'aria-expanded': open,
           'aria-label': `${t('dock-label')} ${summary}${reset === '' ? '' : ` · ${reset}`}`,
           onClick: () => {
-            if (status.phase === 'unverified' || status.usageUnavailable === true) retry()
+            if (status.phase === 'unverified' || status.usageUnavailable === true || (failed && status.phase === 'checking')) retry()
             else if (needsAction) post('/login')
             else setOpen(value => !value)
           },

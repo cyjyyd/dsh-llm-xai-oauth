@@ -11,6 +11,7 @@ import assert from 'node:assert/strict'
 import { mkdir, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { startAccountHost, json } from './support/account-route.mjs'
+import { AccountSession } from '../lib/account.js'
 
 const USABLE = {
   access_token: 'synthetic-access',
@@ -322,6 +323,194 @@ test('R2.1 routes: a parked credit read for A does not answer or commit B', asyn
     release()
     await host.close()
   }
+})
+
+test('R2.2 routes: repeated failures back off and an unknown quota does not reset it', async () => {
+  const host = await startAccountHost({
+    token: usable(),
+    billing: (_request, response) => json(response, 500, { error: 'upstream' }),
+  })
+  try {
+    const delays = []
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      const before = host.counts.billing
+      const body = (await host.get('?refresh=1&retry=1')).body
+      assert.equal(body.phase, 'unverified', JSON.stringify(body))
+      assert.equal(host.counts.billing, before + 1, 'the explicit retry did not probe')
+      delays.push(body.retryAfterMs)
+    }
+    assert.deepEqual(delays, [undefined, undefined, undefined, undefined])
+    const burst = host.counts.billing
+    await host.get()
+    await host.get()
+    assert.equal(host.counts.billing, burst, 'passive polls ignored the local backoff')
+  } finally {
+    await host.close()
+  }
+})
+
+test('R2.2 clock: failures back off 5/10/20s, then recover once the window ends', async () => {
+  let now = 1_000_000
+  let reads = 0
+  const stored = { accessToken: 'synthetic-access', refreshToken: 'synthetic-refresh', expiresAt: now + 3_600_000, clientId: 'synthetic-client', source: 'grok-bridge' }
+  const reader = {
+    async loadTokens() { return stored },
+    async accessToken() { return stored.accessToken },
+    async refreshAfterUnauthorized() { throw new Error('unused') },
+    async startDevice() { throw new Error('unused') },
+    async pollDevice() { throw new Error('unused') },
+    async open() { return false },
+    async applyDefault() {},
+    async readCredits() {
+      reads += 1
+      if (reads <= 4) { const error = new Error('upstream'); error.status = 500; throw error }
+      return { remainingPercent: 40, usedPercent: 60, plan: null, fetchedAt: now }
+    },
+  }
+  const session = new AccountSession({}, reader, () => ({ baseURL: 'http://127.0.0.1', clientVersion: '0', clientMode: 'test' }), undefined, () => now)
+  const probes = []
+  for (const step of [0, 5_000, 10_000, 20_000]) {
+    now += step
+    const before = reads
+    await session.status(true, true)
+    probes.push(reads - before)
+  }
+  assert.deepEqual(probes, [1, 1, 1, 1], 'each explicit retry after its window probed once')
+  now += 1_000
+  await session.status(false, false)
+  assert.equal(reads, 4, 'the local delay did not hold the passive poll')
+  now += 4_000
+  const recovered = await session.status(false, false)
+  assert.equal(reads, 5, 'the window end did not recover with exactly one read')
+  assert.equal(recovered.phase, 'signed-in')
+  assert.equal(recovered.remainingPercent, 40)
+  const after = reads
+  await session.status(false, false)
+  assert.equal(reads, after, 'a fresh snapshot is not re-read immediately')
+})
+
+test('R2.2 clock: a provider Retry-After blocks every entry until it elapses', async () => {
+  let now = 1_000_000
+  let reads = 0
+  const stored = { accessToken: 'synthetic-access', refreshToken: 'synthetic-refresh', expiresAt: now + 3_600_000, clientId: 'synthetic-client', source: 'grok-bridge' }
+  const reader = {
+    async loadTokens() { return stored },
+    async accessToken() { return stored.accessToken },
+    async refreshAfterUnauthorized() { throw new Error('unused') },
+    async startDevice() { throw new Error('unused') },
+    async pollDevice() { throw new Error('unused') },
+    async open() { return false },
+    async applyDefault() {},
+    async readCredits() { throw new Error('unused') },
+    async readCreditsDetailed() {
+      reads += 1
+      if (reads === 1) return { snapshot: null, accepted: false, retryAfterMs: 30_000 }
+      return { snapshot: { remainingPercent: 15, usedPercent: 85, plan: null, fetchedAt: now }, accepted: true }
+    },
+  }
+  const session = new AccountSession({}, reader, () => ({ baseURL: 'http://127.0.0.1', clientVersion: '0', clientMode: 'test' }), undefined, () => now)
+  await session.status(false, false)
+  const first = await session.status(false, false)
+  assert.equal(first.phase, 'signed-in', JSON.stringify(first))
+  assert.equal(first.usageUnavailable, true)
+  assert.equal(first.retryAfterMs, 30_000)
+  now += 29_000
+  await session.status(false, false)
+  await session.status(true, true)
+  await session.refreshUsage(true)
+  assert.equal(reads, 1, 'the provider cooldown was bypassed before it elapsed')
+  now += 1_000
+  const recovered = await session.status(false, false)
+  assert.equal(reads, 2)
+  assert.equal(recovered.phase, 'signed-in')
+  assert.equal(recovered.remainingPercent, 15)
+})
+
+test('R2.2 routes: an accepted but unknown quota keeps the backoff', async () => {
+  const host = await startAccountHost({
+    token: usable(),
+    billing: (_request, response) => json(response, 200, { config: {} }),
+  })
+  try {
+    const first = await host.get()
+    assert.equal(first.body.phase, 'signed-in')
+    assert.equal(first.body.usageUnavailable, true)
+    const reads = host.counts.billing
+    await host.get()
+    await host.get()
+    assert.equal(host.counts.billing, reads, 'an unknown quota let passive polls straight back in')
+    const manual = await host.get('?refresh=1&retry=1')
+    assert.equal(manual.body.usageUnavailable, true)
+    assert.equal(host.counts.billing, reads + 1, 'the explicit retry must still probe once')
+  } finally {
+    await host.close()
+  }
+})
+
+test('R2.2 routes: a parked refresh for A cannot verify or deny B', async () => {
+  const waiters = []
+  const release = () => { while (waiters.length > 0) waiters.shift()() }
+  let tokenCalls = 0
+  const host = await startAccountHost({
+    token: refreshDue(),
+    auth: async (request, body, response) => {
+      tokenCalls += 1
+      if (tokenCalls === 1) {
+        await Promise.race([
+          new Promise(resolve => waiters.push(resolve)),
+          delay(2000),
+        ])
+        return json(response, 200, { access_token: 'due-access', refresh_token: 'due-refresh', expires_in: 3600 })
+      }
+      return json(response, 200, { access_token: 'B-access', refresh_token: 'B-refresh', expires_in: 3600 })
+    },
+  })
+  try {
+    for (let attempt = 0; attempt < 100 && waiters.length === 0; attempt += 1) await delay(10)
+    const parked = host.get()
+    const authFile = join(host.home, '.grok-bridge', 'auth.json')
+    await writeFile(authFile, JSON.stringify({
+      access_token: 'B-access', refresh_token: 'B-refresh', expires_at: Date.now() + 3_600_000,
+    }))
+    release()
+    const stale = await parked
+    const after = await host.get()
+    assert.equal(after.body.reauthorizationRequired, undefined, JSON.stringify(stale.body))
+    assert.notEqual(after.body.phase, 'signed-out', 'the parked A refresh retired B')
+  } finally {
+    release()
+    await host.close()
+  }
+})
+
+test('R2.2 clock: a store read error is a failed check and deletes nothing', async () => {
+  let now = 1_000_000
+  let reads = 0
+  const stored = { accessToken: 'synthetic-access', refreshToken: 'synthetic-refresh', expiresAt: now + 3_600_000, clientId: 'synthetic-client', source: 'grok-bridge' }
+  let broken = false
+  const reader = {
+    async loadTokens() {
+      reads += 1
+      if (broken) throw new Error('EIO')
+      return stored
+    },
+    async accessToken() { return stored.accessToken },
+    async refreshAfterUnauthorized() { throw new Error('unused') },
+    async startDevice() { throw new Error('unused') },
+    async pollDevice() { throw new Error('unused') },
+    async open() { return false },
+    async applyDefault() {},
+    async readCredits() { return { remainingPercent: 40, usedPercent: 60, plan: null, fetchedAt: now } },
+  }
+  const session = new AccountSession({}, reader, () => ({ baseURL: 'http://127.0.0.1', clientVersion: '0', clientMode: 'test' }), undefined, () => now)
+  const ok = await session.status(false, false)
+  assert.equal(ok.phase, 'signed-in')
+  broken = true
+  const failed = await session.status(false, false)
+  assert.equal(failed.phase, 'unverified', JSON.stringify(failed))
+  assert.equal(failed.usageUnavailable, true, 'a failed store read showed the old credit as fresh')
+  assert.notEqual(failed.phase, 'signed-out')
+  assert.equal(reads >= 2, true)
 })
 
 test('R2 routes: the login POST starts one grant and never auto-logs-in afterwards', async () => {

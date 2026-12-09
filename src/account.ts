@@ -91,7 +91,7 @@ export interface AccountReader {
   loadTokens(config: OAuthConfig): Promise<StoredTokens | null>
   accessToken(config: OAuthConfig, signal?: AbortSignal): Promise<string>
   /** Force one refresh after the provider rejected this exact access token. */
-  refreshAfterUnauthorized(config: OAuthConfig, rejectedAccessToken?: string): Promise<string>
+  refreshAfterUnauthorized(config: OAuthConfig, rejectedAccessToken?: string, signal?: AbortSignal): Promise<string>
   startDevice(config: OAuthConfig, signal?: AbortSignal): Promise<DeviceCode>
   pollDevice(config: OAuthConfig, device: DeviceCode, signal?: AbortSignal): Promise<StoredTokens>
   open(url: string): Promise<boolean>
@@ -109,7 +109,7 @@ export function liveAccountReader(): AccountReader {
   return {
     loadTokens: config => loadStoredTokens(config),
     accessToken: (config, signal) => getAccessToken(config, signal),
-    refreshAfterUnauthorized: (config, rejectedAccessToken) => refreshAccessTokenAfterUnauthorized(config, rejectedAccessToken),
+    refreshAfterUnauthorized: (config, rejectedAccessToken, signal) => refreshAccessTokenAfterUnauthorized(config, rejectedAccessToken, signal),
     startDevice: (config, signal) => startDeviceAuth(config, signal),
     pollDevice: (config, device, signal) => pollDeviceAuth(config, device, signal),
     open: url => openBrowser(url),
@@ -328,6 +328,10 @@ export class AccountSession {
   private cooldownGeneration = ''
   /** The last token read failed without proving the file is absent. */
   private storeUnreadable = false
+  /** Bumped when the store generation changes, so a parked refresh cannot commit. */
+  private presenceEpoch = 0
+  private refreshFlight: Promise<void> | undefined
+  private refreshFlightGeneration = ''
   private retryAfterMs: number | undefined
   private reauthorizationRequired = false
   /** Generation the retirement latch describes; a new generation clears it. */
@@ -340,6 +344,7 @@ export class AccountSession {
     private readonly reader: AccountReader,
     private readonly connection: () => { baseURL: string; clientVersion: string; clientMode: string },
     private readonly ctx: Context | undefined,
+    private readonly clock: () => number = Date.now,
   ) {}
 
   /**
@@ -363,12 +368,7 @@ export class AccountSession {
     }
     // A provider cooldown is authoritative for every caller, including an
     // explicit retry and a refresh-due grant. Nothing upstream runs until it ends.
-    if (Date.now() < this.providerCooldownUntil && this.cooldownGeneration === tokens.accessToken) {
-      return this.view()
-    }
-    if (!retry && this.checkFailed && Date.now() < this.nextAttemptAt && this.cooldownGeneration === tokens.accessToken) {
-      return this.view()
-    }
+    if (this.cooling(tokens.accessToken, retry)) return this.view()
     await this.refreshPresence(tokens)
     if (this.reauthorizationRequired && !retry) return this.view()
     if (retry) return this.readUsage(true)
@@ -423,6 +423,7 @@ export class AccountSession {
 
   async refreshUsage(force: boolean): Promise<PublicAccountStatus> {
     const tokens = await this.loadTokens()
+    if (tokens !== null && this.cooling(tokens.accessToken, force)) return this.view()
     await this.refreshPresence(tokens)
     return this.readUsage(force)
   }
@@ -440,9 +441,7 @@ export class AccountSession {
   private async readUsage(force: boolean): Promise<PublicAccountStatus> {
     const generation = this.currentGeneration
     if (this.usageFlight !== undefined && this.usageFlightGeneration === generation) return this.usageFlight
-    if (!force && this.checkFailed && Date.now() < this.nextAttemptAt && this.cooldownGeneration === generation) {
-      return this.view()
-    }
+    if (this.cooling(generation, force)) return this.view()
     const flight = this.readUsageOnce(force, generation)
     this.usageFlight = flight
     this.usageFlightGeneration = generation
@@ -467,7 +466,7 @@ export class AccountSession {
     if (!force && !verifying
       && this.usage !== undefined
       && this.usageToken === generation
-      && Date.now() - this.usageAt < USAGE_FRESH_MS) {
+      && this.clock() - this.usageAt < USAGE_FRESH_MS) {
       return this.view()
     }
     if (this.usageToken !== generation) {
@@ -488,11 +487,6 @@ export class AccountSession {
       // A retirement that happened during this same read is authoritative and
       // must not be undone by an earlier success in this call.
       if (this.reauthorizationRequired) return this.view()
-      this.checkFailed = false
-      this.failureCount = 0
-      this.nextAttemptAt = 0
-      this.providerCooldownUntil = 0
-      this.retryAfterMs = undefined
       if (!result.accepted) {
         // The credential was not accepted as proof of authorization. Keep a
         // previously verified generation signed in on a temporary failure, but
@@ -519,14 +513,21 @@ export class AccountSession {
       this.issue = 'refresh-succeeded' === this.issue ? 'refresh-succeeded' : undefined
       if (result.snapshot === null) {
         // Accepted credential, unusable quota payload: signed in, quota unknown.
+        // The retry state stays, so a passive poll cannot bypass the backoff.
         this.usageFailure = true
+        this.checkFailed = true
         this.issue = 'temporary-unavailable'
         this.scheduleRetry(result.retryAfterMs, effective)
         return this.view()
       }
+      this.checkFailed = false
+      this.failureCount = 0
+      this.nextAttemptAt = 0
+      this.providerCooldownUntil = 0
+      this.retryAfterMs = undefined
       this.usage = result.snapshot
       this.usageToken = effective
-      this.usageAt = Date.now()
+      this.usageAt = this.clock()
       this.usageFailure = false
       this.issue = result.snapshot.remainingPercent <= 0
         ? 'quota-exhausted'
@@ -588,19 +589,30 @@ export class AccountSession {
     return this.view()
   }
 
+  /**
+   * Whether this generation must not touch the provider yet.
+   * A provider `Retry-After` blocks every caller, including an explicit retry;
+   * the ordinary local delay stays bypassable.
+   */
+  private cooling(generation: string, explicit: boolean): boolean {
+    if (this.cooldownGeneration !== generation) return false
+    if (this.clock() < this.providerCooldownUntil) return true
+    return !explicit && this.checkFailed && this.clock() < this.nextAttemptAt
+  }
+
   private scheduleRetry(retryAfterMs: number | undefined, generation: string): void {
     this.failureCount = Math.min(this.failureCount + 1, 6)
     this.cooldownGeneration = generation
     const local = Math.min(RETRY_MAX_MS, RETRY_BASE_MS * 2 ** (this.failureCount - 1))
     if (retryAfterMs !== undefined) {
       this.retryAfterMs = retryAfterMs
-      this.providerCooldownUntil = Date.now() + retryAfterMs
+      this.providerCooldownUntil = this.clock() + retryAfterMs
       this.nextAttemptAt = this.providerCooldownUntil
       return
     }
     this.retryAfterMs = undefined
     this.providerCooldownUntil = 0
-    this.nextAttemptAt = Date.now() + local
+    this.nextAttemptAt = this.clock() + local
   }
 
   /**
@@ -615,6 +627,9 @@ export class AccountSession {
    */
   private async readCreditsWithRefresh(): Promise<CreditRead> {
     const connection = this.connection()
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), CREDIT_READ_TIMEOUT_MS)
+    const signal = controller.signal
     const read = async (token: string): Promise<CreditReadOutcome> => {
       if (this.reader.readCreditsDetailed !== undefined) {
         return await this.reader.readCreditsDetailed(
@@ -622,6 +637,7 @@ export class AccountSession {
           token,
           connection.clientVersion,
           connection.clientMode,
+          signal,
         )
       }
       const snapshot = await this.reader.readCredits(
@@ -629,32 +645,37 @@ export class AccountSession {
         token,
         connection.clientVersion,
         connection.clientMode,
+        signal,
       )
       return { snapshot, accepted: snapshot !== null }
     }
-    const token = await this.reader.accessToken(this.config)
     try {
-      return { ...await read(token), token }
-    } catch (error) {
-      if (!(error instanceof CreditUnauthorized)) throw error
-    }
-    let refreshed: string
-    try {
-      refreshed = await this.reader.refreshAfterUnauthorized(this.config, token)
-    } catch (error) {
-      // Keep the refusal context: the failed refresh alone would look like a
-      // transport problem and wrongly preserve a verified claim.
-      throw markAccessDenied(error, token)
-    }
-    this.issue = 'refresh-succeeded'
-    // Always retry the resource, even when the refresh returned the same token
-    // text: an unchanged string is not proof that the refusal went away (the
-    // expiry or refresh token may have changed). A retry denial is a denial.
-    try {
-      return { ...await read(refreshed), token: refreshed }
-    } catch (error) {
-      if (!(error instanceof CreditUnauthorized)) throw error
-      throw markAccessDenied(error, refreshed)
+      const token = await this.reader.accessToken(this.config, signal)
+      try {
+        return { ...await read(token), token }
+      } catch (error) {
+        if (!(error instanceof CreditUnauthorized)) throw error
+      }
+      let refreshed: string
+      try {
+        refreshed = await this.reader.refreshAfterUnauthorized(this.config, token, signal)
+      } catch (error) {
+        // Keep the refusal context: the failed refresh alone would look like a
+        // transport problem and wrongly preserve a verified claim.
+        throw markAccessDenied(error, token)
+      }
+      this.issue = 'refresh-succeeded'
+      // Always retry the resource, even when the refresh returned the same token
+      // text: an unchanged string is not proof that the refusal went away (the
+      // expiry or refresh token may have changed). A retry denial is a denial.
+      try {
+        return { ...await read(refreshed), token: refreshed }
+      } catch (error) {
+        if (!(error instanceof CreditUnauthorized)) throw error
+        throw markAccessDenied(error, refreshed)
+      }
+    } finally {
+      clearTimeout(timer)
     }
   }
 
@@ -709,6 +730,7 @@ export class AccountSession {
       // say the check failed, instead of deleting a login that is still there.
       this.storeUnreadable = true
       this.checkFailed = true
+      this.usageFailure = true
       return null
     }
   }
@@ -752,6 +774,7 @@ export class AccountSession {
         this.reauthGeneration = ''
       }
       if (this.deniedGeneration !== generation) this.deniedGeneration = ''
+      this.presenceEpoch += 1
       this.currentGeneration = generation
       this.usage = undefined
       this.usageToken = ''
@@ -783,12 +806,34 @@ export class AccountSession {
       return
     }
     if (freshness === 'refresh-due') {
-      if (Date.now() < this.providerCooldownUntil && this.cooldownGeneration === generation) return
-      if (this.checkFailed && Date.now() < this.nextAttemptAt && this.cooldownGeneration === generation) return
+      if (this.cooling(generation, false)) return
+      if (this.refreshFlight !== undefined && this.refreshFlightGeneration === generation) return
+      const epoch = this.presenceEpoch
+      const flight = this.refreshDue(generation, epoch)
+      this.refreshFlight = flight
+      this.refreshFlightGeneration = generation
+      void flight.finally(() => {
+        if (this.refreshFlight === flight) {
+          this.refreshFlight = undefined
+          this.refreshFlightGeneration = ''
+        }
+      })
+      await flight
+      return
+    }
+    this.signedIn = this.verifiedGeneration === generation
+  }
+
+  /** One bounded refresh for a refresh-due grant, committed only for its generation. */
+  private async refreshDue(generation: string, epoch: number): Promise<void> {
       const controller = new AbortController()
       const timer = setTimeout(() => controller.abort(), CREDIT_READ_TIMEOUT_MS)
       try {
         const token = await this.reader.accessToken(this.config, controller.signal)
+        const latest = await this.loadTokens()
+        if (epoch !== this.presenceEpoch || latest === null) return
+        if (latest.accessToken !== token && latest.accessToken !== generation) return
+        if (this.currentGeneration !== generation && this.currentGeneration !== token) return
         // A successful refresh is server evidence for the rotated generation.
         this.currentGeneration = token
         this.verifiedGeneration = token
@@ -801,6 +846,9 @@ export class AccountSession {
         this.reauthGeneration = ''
         this.issue = 'refresh-succeeded'
       } catch (error) {
+        const latest = await this.loadTokens()
+        if (epoch !== this.presenceEpoch || this.currentGeneration !== generation) return
+        if (latest !== null && latest.accessToken !== generation) return
         if (classifyAccountIssue(error) === 'refresh-rejected') {
           this.signedIn = false
           this.reauthorizationRequired = true
@@ -817,9 +865,6 @@ export class AccountSession {
       } finally {
         clearTimeout(timer)
       }
-      return
-    }
-    this.signedIn = this.verifiedGeneration === generation
   }
 
   private view(): PublicAccountStatus {
@@ -829,6 +874,7 @@ export class AccountSession {
       : undefined
     let phase: AccountPhase
     if (this.reauthorizationRequired) phase = 'signed-out'
+    else if (this.storeUnreadable) phase = 'unverified'
     else if (this.currentGeneration === '') phase = 'signed-out'
     else if (this.signedIn) phase = usage === undefined && !this.usageFailure ? 'reading-credit' : 'signed-in'
     else if (this.checkFailed) phase = 'unverified'
@@ -885,6 +931,7 @@ export function createAccountSession(
   ctx: Context | undefined,
   connection: () => { baseURL: string; clientVersion: string; clientMode: string },
   reader: AccountReader = liveAccountReader(),
+  clock: () => number = Date.now,
 ): AccountSession {
-  return new AccountSession(defaultOAuthConfig(), reader, connection, ctx)
+  return new AccountSession(defaultOAuthConfig(), reader, connection, ctx, clock)
 }
