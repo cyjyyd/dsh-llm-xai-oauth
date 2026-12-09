@@ -5,6 +5,11 @@
  * auth file path. Login is a user click: the Host starts the device grant,
  * the page shows the user code and verification URL, and polling finishes
  * the grant. Starting a login is not an agent tool — it grants authority.
+ *
+ * Authorization evidence and quota evidence are separate. A server-accepted
+ * credential is signed in even when the credit payload is missing or cannot be
+ * parsed; the quota is then merely unavailable and retryable. Local freshness
+ * is never evidence, and a failed check is never rendered as a login prompt.
  */
 import type { Context } from '@deepseek-ai/cordis'
 import { fetch as undiciFetch } from 'undici'
@@ -25,8 +30,20 @@ import type { DeviceCode, OAuthConfig, StoredTokens } from './oauth.js'
 import { billingUrl, classifyAccountIssue, snapshotFromPayloads, userUrl } from './usage.js'
 import type { AccountIssue } from './usage.js'
 import type { CreditSnapshot } from './usage.js'
+import { retryAfterMsFromHeader } from './errors.js'
 
-export type AccountPhase = 'signed-out' | 'unverified' | 'checking' | 'waiting' | 'signed-in' | 'error'
+export type AccountPhase =
+  /** No credential at all, or a retirement the user must act on. */
+  | 'signed-out'
+  /** A credential exists but the server has not answered for it yet. */
+  | 'checking'
+  /** Server accepted the credential, credit read still in flight. */
+  | 'reading-credit'
+  /** The check failed (temporary or refused). Explicit retry, never auto-login. */
+  | 'unverified'
+  | 'waiting'
+  | 'signed-in'
+  | 'error'
 
 /** Everything the page is allowed to render. */
 export interface PublicAccountStatus {
@@ -53,12 +70,21 @@ export interface PublicAccountStatus {
   onDemandUsedCents?: number
   onDemandCapCents?: number
   unifiedBilling?: boolean
-  /** Set when credits could not be read but the account is otherwise signed in. */
+  /** Set when the credential is accepted but the credit payload is not usable. */
   usageUnavailable?: boolean
   /** The saved grant was rejected, so the page must start a new authorization. */
   reauthorizationRequired?: boolean
   /** Public classification of the latest refresh or credit read. */
   issue?: AccountIssue
+  /** Provider hint for the next permitted retry, from Retry-After. */
+  retryAfterMs?: number
+}
+
+/** One authenticated credit read. `accepted` is the authorization evidence. */
+export interface CreditReadOutcome {
+  snapshot: CreditSnapshot | null
+  accepted: boolean
+  retryAfterMs?: number
 }
 
 export interface AccountReader {
@@ -72,6 +98,11 @@ export interface AccountReader {
   /** Persist Grok as the harness default after a grant completes. */
   applyDefault(ctx: Context | undefined): Promise<unknown>
   readCredits(baseURL: string, token: string, clientVersion: string, clientMode: string, signal?: AbortSignal): Promise<CreditSnapshot | null>
+  /**
+   * Same read, but reports whether the server accepted the credential even when
+   * the quota payload is missing. Older scripted readers may omit it.
+   */
+  readCreditsDetailed?(baseURL: string, token: string, clientVersion: string, clientMode: string, signal?: AbortSignal): Promise<CreditReadOutcome>
 }
 
 export function liveAccountReader(): AccountReader {
@@ -85,6 +116,8 @@ export function liveAccountReader(): AccountReader {
     applyDefault: ctx => applyDshDefaultModel(ctx),
     readCredits: (baseURL, token, clientVersion, clientMode, signal) =>
       readCreditSnapshot(baseURL, token, clientVersion, clientMode, signal),
+    readCreditsDetailed: (baseURL, token, clientVersion, clientMode, signal) =>
+      readCreditsDetailed(baseURL, token, clientVersion, clientMode, signal),
   }
 }
 
@@ -122,6 +155,72 @@ async function readJson(response: { ok: boolean; status: number; json(): Promise
   }
 }
 
+/** Hard ceiling for one account HTTP read, so no poll can hang the route. */
+const CREDIT_READ_TIMEOUT_MS = 10_000
+/** The optional profile lookup must never extend the billing wait. */
+const USER_READ_TIMEOUT_MS = 5_000
+
+function boundedSignal(signal: AbortSignal | undefined, timeoutMs: number): AbortSignal {
+  const timeout = AbortSignal.timeout(timeoutMs)
+  if (signal === undefined) return timeout
+  const anyOf = (AbortSignal as unknown as { any?: (signals: AbortSignal[]) => AbortSignal }).any
+  return typeof anyOf === 'function' ? anyOf([signal, timeout]) : timeout
+}
+
+/**
+ * Read remaining credits and report whether the credential itself was accepted.
+ *
+ * A 401/403 means the token was refused; anything else (including an unexpected
+ * body) is unauthoritative for the quota but still proves the server accepted
+ * the credential when the response was 2xx, except an explicit typed resource
+ * denial, which the caller may refresh once.
+ */
+export async function readCreditsDetailed(
+  baseURL: string,
+  token: string,
+  clientVersion: string,
+  clientMode: string,
+  signal?: AbortSignal,
+): Promise<CreditReadOutcome> {
+  const dispatcher = proxyDispatcher()
+  const headers = {
+    authorization: `Bearer ${token}`,
+    accept: 'application/json',
+    'x-xai-token-auth': 'xai-grok-cli',
+    ...grokClientHeaders(clientVersion, clientMode),
+  }
+  const billing = await undiciFetch(billingUrl(baseURL), {
+    method: 'GET',
+    headers,
+    signal: boundedSignal(signal, CREDIT_READ_TIMEOUT_MS),
+    ...dispatcher === undefined ? {} : { dispatcher },
+  })
+  if (billing.status === 401 || billing.status === 403) {
+    throw new CreditUnauthorized()
+  }
+  if (!billing.ok) {
+    const body = await readBody(billing)
+    if (rejectedGrantResponse(billing.status, body)) throw new CreditUnauthorized(body)
+    const retryAfterMs = retryAfterMsFromHeader(billing.headers.get('retry-after'))
+    return { snapshot: null, accepted: false, ...retryAfterMs === undefined ? {} : { retryAfterMs } }
+  }
+  const billingBody = await readJson(billing)
+  let userBody: unknown = null
+  try {
+    const user = await undiciFetch(userUrl(baseURL), {
+      method: 'GET',
+      headers,
+      signal: boundedSignal(signal, USER_READ_TIMEOUT_MS),
+      ...dispatcher === undefined ? {} : { dispatcher },
+    })
+    if (user.ok) userBody = await readJson(user)
+  } catch {
+    userBody = null
+  }
+  const parsed = snapshotFromPayloads(billingBody, userBody)
+  return { snapshot: parsed.ok ? parsed.snapshot : null, accepted: true }
+}
+
 /**
  * Read remaining credits. A 401/403 means the token was refused; anything else
  * (including an unexpected body) is reported as unavailable by the caller,
@@ -134,38 +233,7 @@ export async function readCreditSnapshot(
   clientMode: string,
   signal?: AbortSignal,
 ): Promise<CreditSnapshot | null> {
-  const dispatcher = proxyDispatcher()
-  const headers = {
-    authorization: `Bearer ${token}`,
-    accept: 'application/json',
-    'x-xai-token-auth': 'xai-grok-cli',
-    ...grokClientHeaders(clientVersion, clientMode),
-  }
-  const init = {
-    method: 'GET' as const,
-    headers,
-    signal,
-    ...dispatcher === undefined ? {} : { dispatcher },
-  }
-  const billing = await undiciFetch(billingUrl(baseURL), init)
-  if (billing.status === 401 || billing.status === 403) {
-    throw new CreditUnauthorized()
-  }
-  if (!billing.ok) {
-    const body = await readBody(billing)
-    if (rejectedGrantResponse(billing.status, body)) throw new CreditUnauthorized(body)
-    return null
-  }
-  const billingBody = await readJson(billing)
-  let userBody: unknown = null
-  try {
-    const user = await undiciFetch(userUrl(baseURL), init)
-    if (user.ok) userBody = await readJson(user)
-  } catch {
-    userBody = null
-  }
-  const parsed = snapshotFromPayloads(billingBody, userBody)
-  return parsed.ok ? parsed.snapshot : null
+  return (await readCreditsDetailed(baseURL, token, clientVersion, clientMode, signal)).snapshot
 }
 
 export class CreditUnauthorized extends Error {
@@ -183,6 +251,9 @@ interface PendingGrant {
 }
 
 const USAGE_FRESH_MS = 30_000
+/** First delay after a failed check; doubles up to the cap. */
+const RETRY_BASE_MS = 5_000
+const RETRY_MAX_MS = 60_000
 
 /** True when the provider explicitly refused the access token. */
 function isAccessDenied(error: unknown): boolean {
@@ -204,8 +275,17 @@ function markAccessDenied(error: unknown, generation: string): Error {
   return target
 }
 
+function errorRetryAfterMs(error: unknown): number | undefined {
+  if (typeof error !== 'object' || error === null) return undefined
+  const value = (error as { providerRetryAfterMs?: unknown }).providerRetryAfterMs
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : undefined
+}
+
 interface CreditRead {
   snapshot: CreditSnapshot | null
+  /** The server accepted this access token (even if the quota is unreadable). */
+  accepted: boolean
+  retryAfterMs?: number
   /** The access token the snapshot was actually read with. */
   token: string
 }
@@ -230,14 +310,20 @@ export class AccountSession {
   private usageFlight: Promise<PublicAccountStatus> | undefined
   private usageFlightGeneration = ''
   private signedIn = false
-  private unverified = false
+  /** A check for the current generation failed; the UI may offer retry. */
+  private checkFailed = false
   /** Access token currently in the store; a switch invalidates cached state. */
   private currentGeneration = ''
   /** Access token the authorization server last accepted in this session. */
   private verifiedGeneration = ''
   /** Generation an explicit refusal already invalidated; retried on demand only. */
   private deniedGeneration = ''
+  /** Earliest instant for the next automatic check after a failure. */
+  private nextAttemptAt = 0
+  private retryAfterMs: number | undefined
   private reauthorizationRequired = false
+  /** Generation the retirement latch describes; a new generation clears it. */
+  private reauthGeneration = ''
   private issue: AccountIssue | undefined
   private plan: string | undefined
 
@@ -256,15 +342,21 @@ export class AccountSession {
     return this.view()
   }
 
-  async status(refreshUsage = false): Promise<PublicAccountStatus> {
+  /**
+   * The registered passive GET. `refresh` keeps the old "read now" meaning;
+   * `retry` is an explicit user action and may bypass a failure backoff once.
+   */
+  async status(refresh = false, retry = false): Promise<PublicAccountStatus> {
     const tokens = await this.loadTokens()
     await this.refreshPresence(tokens)
-    if (refreshUsage && this.signedIn) {
-      await this.readUsage(false)
-    } else if (this.currentGeneration !== '' && this.verifiedGeneration !== this.currentGeneration) {
-      // One authenticated read is the bounded check for a generation this
-      // session has not seen accepted yet. It never forces a refresh.
-      await this.readUsage(false)
+    if (tokens === null) return this.view()
+    if (this.reauthorizationRequired && !retry) return this.view()
+    if (retry) return this.readUsage(true)
+    if (refresh || this.signedIn || this.verifiedGeneration !== this.currentGeneration) {
+      // A signed-in session with a credit read already running answers at once:
+      // the page can show "reading credit" without holding the route open.
+      if (this.signedIn && this.usageFlight !== undefined) return this.view()
+      return this.readUsage(false)
     }
     return this.view()
   }
@@ -326,24 +418,18 @@ export class AccountSession {
    * generation, and a failure never advances the freshness clock.
    */
   private async readUsage(force: boolean): Promise<PublicAccountStatus> {
-    const stored = await this.loadTokens()
-    if (stored !== null
-      && this.usageFlight !== undefined
-      && this.usageFlightGeneration === stored.accessToken
-      && !force) {
-      return this.usageFlight
-    }
+    if (!force && this.usageFlight !== undefined) return this.usageFlight
+    if (!force && this.checkFailed && Date.now() < this.nextAttemptAt) return this.view()
+    if (!force && this.usageFailure && Date.now() < this.nextAttemptAt) return this.view()
     const flight = this.readUsageOnce(force)
-    if (stored !== null) {
-      this.usageFlight = flight
-      this.usageFlightGeneration = stored.accessToken
-      void flight.finally(() => {
-        if (this.usageFlight === flight) {
-          this.usageFlight = undefined
-          this.usageFlightGeneration = ''
-        }
-      })
-    }
+    this.usageFlight = flight
+    this.usageFlightGeneration = this.currentGeneration
+    void flight.finally(() => {
+      if (this.usageFlight === flight) {
+        this.usageFlight = undefined
+        this.usageFlightGeneration = ''
+      }
+    })
     return flight
   }
 
@@ -352,9 +438,10 @@ export class AccountSession {
     const stored = await this.loadTokens()
     if (stored === null) return this.view()
     const generation = stored.accessToken
+    // An explicit refusal of this exact generation is re-probed only on demand.
+    if (!force && this.deniedGeneration === generation) return this.view()
     const verifying = this.verifiedGeneration !== generation
-    if (verifying && !force && this.deniedGeneration === generation) return this.view()
-    if (!verifying && !this.signedIn) return this.view()
+    if (!force && !verifying && !this.signedIn) return this.view()
     if (!force && !verifying
       && this.usage !== undefined
       && this.usageToken === generation
@@ -376,22 +463,45 @@ export class AccountSession {
       // Commit only while the newest request still sees exactly the generation
       // this read used; a third generation means a newer login won.
       if (current === null || current.accessToken !== effective) return this.view()
-      // A refusal during this same read already published the authoritative state.
-      // The first billing response in that call must not be committed afterwards.
-      if (this.issue === 'refresh-rejected' || this.reauthorizationRequired) return this.view()
-      if (result.snapshot === null) {
+      // A retirement that happened during this same read is authoritative and
+      // must not be undone by an earlier success in this call.
+      if (this.reauthorizationRequired) return this.view()
+      this.checkFailed = false
+      this.nextAttemptAt = 0
+      this.retryAfterMs = undefined
+      if (!result.accepted) {
+        // The credential was not accepted as proof of authorization. Keep a
+        // previously verified generation signed in on a temporary failure, but
+        // never claim a never-verified one is signed in.
         this.usageFailure = true
         this.issue = 'temporary-unavailable'
+        this.deniedGeneration = ''
+        this.checkFailed = true
+        if (this.verifiedGeneration === effective) {
+          this.signedIn = true
+        } else {
+          this.signedIn = false
+        }
+        this.scheduleRetry(result.retryAfterMs)
         return this.view()
       }
-      this.usage = result.snapshot
-      this.usageToken = effective
+      // Authoritative: the server accepted this exact generation.
       this.currentGeneration = effective
       this.verifiedGeneration = effective
       this.deniedGeneration = ''
       this.signedIn = true
-      this.unverified = false
       this.reauthorizationRequired = false
+      this.reauthGeneration = ''
+      this.issue = 'refresh-succeeded' === this.issue ? 'refresh-succeeded' : undefined
+      if (result.snapshot === null) {
+        // Accepted credential, unusable quota payload: signed in, quota unknown.
+        this.usageFailure = true
+        this.issue = 'temporary-unavailable'
+        this.scheduleRetry(result.retryAfterMs)
+        return this.view()
+      }
+      this.usage = result.snapshot
+      this.usageToken = effective
       this.usageAt = Date.now()
       this.usageFailure = false
       this.issue = result.snapshot.remainingPercent <= 0
@@ -410,15 +520,16 @@ export class AccountSession {
         if (latest === null || latest.accessToken === target) {
           this.issue = issue
           this.signedIn = false
-          this.unverified = false
+          this.checkFailed = false
           this.reauthorizationRequired = true
+          this.reauthGeneration = target
           this.usage = undefined
           this.plan = undefined
           this.usageToken = ''
           this.verifiedGeneration = ''
           this.deniedGeneration = ''
+          this.usageFailure = true
         }
-        this.usageFailure = true
         return this.view()
       }
       // A failure says nothing about a generation the store no longer holds.
@@ -427,13 +538,14 @@ export class AccountSession {
       }
       this.issue = issue
       this.usageFailure = true
+      this.checkFailed = true
+      this.scheduleRetry(errorRetryAfterMs(error))
       if (isAccessDenied(error)) {
         // An explicit refusal ends the verified claim for the generation that
         // was actually refused, without deleting the recoverable credential.
         // When a refresh rotated the store, that generation is the rotated one:
         // adopt it as current and drop the refused generation's cached facts.
         this.signedIn = false
-        this.unverified = true
         this.verifiedGeneration = ''
         this.deniedGeneration = target
         if (latest.accessToken === target && target !== generation) {
@@ -446,14 +558,17 @@ export class AccountSession {
       }
       // A transport-only failure keeps a generation that was already verified
       // recoverable; a never-verified generation is not "signed in".
-      if (this.verifiedGeneration === generation) {
-        this.signedIn = true
-      } else {
-        this.signedIn = false
-        this.unverified = true
-      }
+      this.signedIn = this.verifiedGeneration === generation
     }
     return this.view()
+  }
+
+  private scheduleRetry(retryAfterMs: number | undefined): void {
+    this.retryAfterMs = retryAfterMs
+    const attempt = Math.max(1, this.checkFailed ? 1 : 1)
+    void attempt
+    const delay = retryAfterMs ?? Math.min(RETRY_MAX_MS, RETRY_BASE_MS)
+    this.nextAttemptAt = Date.now() + delay
   }
 
   /**
@@ -468,15 +583,26 @@ export class AccountSession {
    */
   private async readCreditsWithRefresh(): Promise<CreditRead> {
     const connection = this.connection()
-    const read = async (token: string): Promise<CreditSnapshot | null> => await this.reader.readCredits(
-      connection.baseURL,
-      token,
-      connection.clientVersion,
-      connection.clientMode,
-    )
+    const read = async (token: string): Promise<CreditReadOutcome> => {
+      if (this.reader.readCreditsDetailed !== undefined) {
+        return await this.reader.readCreditsDetailed(
+          connection.baseURL,
+          token,
+          connection.clientVersion,
+          connection.clientMode,
+        )
+      }
+      const snapshot = await this.reader.readCredits(
+        connection.baseURL,
+        token,
+        connection.clientVersion,
+        connection.clientMode,
+      )
+      return { snapshot, accepted: snapshot !== null }
+    }
     const token = await this.reader.accessToken(this.config)
     try {
-      return { snapshot: await read(token), token }
+      return { ...await read(token), token }
     } catch (error) {
       if (!(error instanceof CreditUnauthorized)) throw error
     }
@@ -493,12 +619,13 @@ export class AccountSession {
     // text: an unchanged string is not proof that the refusal went away (the
     // expiry or refresh token may have changed). A retry denial is a denial.
     try {
-      return { snapshot: await read(refreshed), token: refreshed }
+      return { ...await read(refreshed), token: refreshed }
     } catch (error) {
       if (!(error instanceof CreditUnauthorized)) throw error
       throw markAccessDenied(error, refreshed)
     }
   }
+
   dispose(): void {
     this.stopPending()
   }
@@ -511,7 +638,8 @@ export class AccountSession {
       this.failure = undefined
       this.signedIn = true
       this.reauthorizationRequired = false
-      this.unverified = false
+      this.reauthGeneration = ''
+      this.checkFailed = false
       this.issue = undefined
       // A completed device grant is server evidence for its own generation.
       this.currentGeneration = granted.accessToken
@@ -556,28 +684,35 @@ export class AccountSession {
    * unexpired but revoked credential. A refresh-due grant — including an
    * unknown expiry that has a refresh token — is verified by one bounded
    * refresh. An elapsed grant without a refresh grant needs a new
-   * authorization, and that state is latched until a login succeeds.
+   * authorization, and that state is latched until a login succeeds or the
+   * store moves to a different generation.
    */
   private async refreshPresence(tokens: StoredTokens | null): Promise<void> {
     if (tokens === null) {
       this.currentGeneration = ''
       this.verifiedGeneration = ''
       this.signedIn = false
-      this.unverified = false
+      this.checkFailed = false
       this.usage = undefined
       this.usageToken = ''
       this.plan = undefined
       this.issue = undefined
       this.usageFailure = false
+      this.deniedGeneration = ''
+      this.nextAttemptAt = 0
       // Keep `reauthorizationRequired`: a missing file does not cancel a
       // retirement the user still has to act on.
       return
     }
     const generation = tokens.accessToken
     if (generation !== this.currentGeneration) {
-      // A different credential invalidates every cached fact about the old one,
-      // but a denial marker for the generation the store just moved to stays
-      // (otherwise the next poll would re-probe an already refused token).
+      // A different credential invalidates every cached fact about the old one.
+      // A retirement or denial that belonged to a different generation must not
+      // keep the new grant out: the new generation is unproven, not refused.
+      if (this.reauthGeneration !== generation) {
+        this.reauthorizationRequired = false
+        this.reauthGeneration = ''
+      }
       if (this.deniedGeneration !== generation) this.deniedGeneration = ''
       this.currentGeneration = generation
       this.usage = undefined
@@ -585,19 +720,26 @@ export class AccountSession {
       this.plan = undefined
       this.issue = undefined
       this.usageFailure = false
+      this.checkFailed = false
+      this.nextAttemptAt = 0
+      this.retryAfterMs = undefined
+      if (this.verifiedGeneration !== generation) this.signedIn = false
     }
     const freshness = tokenFreshness(tokens)
     if (freshness === 'expired-unrefreshable') {
       this.signedIn = false
-      this.unverified = false
       this.reauthorizationRequired = true
+      this.reauthGeneration = generation
       this.usage = undefined
       this.plan = undefined
       return
     }
     if (freshness === 'unverified') {
+      // Unknown expiry and no way to ask the server: this needs a new grant,
+      // not a retry that can never succeed.
       this.signedIn = false
-      this.unverified = true
+      this.reauthorizationRequired = true
+      this.reauthGeneration = generation
       return
     }
     if (freshness === 'refresh-due') {
@@ -607,39 +749,43 @@ export class AccountSession {
         this.currentGeneration = token
         this.verifiedGeneration = token
         this.signedIn = true
-        this.unverified = false
+        this.checkFailed = false
         this.reauthorizationRequired = false
+        this.reauthGeneration = ''
         this.issue = 'refresh-succeeded'
       } catch (error) {
         if (classifyAccountIssue(error) === 'refresh-rejected') {
           this.signedIn = false
-          this.unverified = false
           this.reauthorizationRequired = true
+          this.reauthGeneration = this.currentGeneration
           this.usage = undefined
           this.plan = undefined
           this.verifiedGeneration = ''
         } else {
           this.signedIn = false
-          this.unverified = true
+          this.checkFailed = true
           this.issue = classifyAccountIssue(error)
+          this.scheduleRetry(errorRetryAfterMs(error))
         }
       }
       return
     }
     this.signedIn = this.verifiedGeneration === generation
-    this.unverified = !this.signedIn
   }
+
   private view(): PublicAccountStatus {
     // Never render a snapshot as current when the store moved to another token.
     const usage = this.usageToken !== '' && this.usageToken === this.currentGeneration
       ? this.usage
       : undefined
+    let phase: AccountPhase
+    if (this.reauthorizationRequired) phase = 'signed-out'
+    else if (this.currentGeneration === '') phase = 'signed-out'
+    else if (this.signedIn) phase = usage === undefined && !this.usageFailure ? 'reading-credit' : 'signed-in'
+    else if (this.checkFailed) phase = 'unverified'
+    else phase = 'checking'
     const base: PublicAccountStatus = {
-      phase: this.reauthorizationRequired
-        ? 'signed-out'
-        : this.unverified
-          ? (this.usageFlight !== undefined && this.usageFlightGeneration === this.currentGeneration ? 'checking' : 'unverified')
-          : 'signed-out',
+      phase,
       ...this.plan === undefined ? {} : { plan: this.plan },
       ...usage === undefined ? {} : {
         remainingPercent: usage.remainingPercent,
@@ -658,6 +804,7 @@ export class AccountSession {
       },
       ...this.usageFailure ? { usageUnavailable: true } : {},
       ...this.reauthorizationRequired ? { reauthorizationRequired: true } : {},
+      ...this.retryAfterMs === undefined ? {} : { retryAfterMs: this.retryAfterMs },
       ...this.issue === undefined ? {} : { issue: this.issue },
     }
     if (this.pending !== undefined) {
@@ -672,7 +819,6 @@ export class AccountSession {
     if (this.failure !== undefined && !this.signedIn) {
       return { ...base, phase: 'error', message: this.failure }
     }
-    if (this.signedIn) return { ...base, phase: 'signed-in' }
     return base
   }
 }
@@ -693,4 +839,3 @@ export function createAccountSession(
 ): AccountSession {
   return new AccountSession(defaultOAuthConfig(), reader, connection, ctx)
 }
-

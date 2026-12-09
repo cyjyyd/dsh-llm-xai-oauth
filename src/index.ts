@@ -507,7 +507,10 @@ function registerAccountSurface(ctx: Context, account: AccountSession): void {
       requestBody: 'buffered',
       fetch: async (request) => {
         const url = new URL(request.url, 'http://127.0.0.1')
-        return json(await account.status(url.searchParams.get('refresh') === '1'))
+        return json(await account.status(
+          url.searchParams.get('refresh') === '1',
+          url.searchParams.get('retry') === '1',
+        ))
       },
     }), 'llm-xai-oauth: account status route')
     child.effect(() => connection.fetch!.register!({

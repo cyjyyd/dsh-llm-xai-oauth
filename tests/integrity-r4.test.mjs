@@ -1,3 +1,4 @@
+import './isolate.mjs'
 /**
  * R4 narrow regressions.
  *

@@ -1,0 +1,275 @@
+/**
+ * R2: real registered account routes, mock provider, synthetic credentials.
+ *
+ * Every case drives `GET/POST /api/llm-xai-oauth/account` as registered by
+ * `apply`, so request counts and public state come from the shipped route and
+ * AccountSession, not from a helper.
+ */
+import './isolate.mjs'
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { mkdir, writeFile } from 'node:fs/promises'
+import { dirname, join } from 'node:path'
+import { startAccountHost, json } from './support/account-route.mjs'
+
+const USABLE = {
+  access_token: 'synthetic-access',
+  refresh_token: null,
+  expires_at: Date.now() + 3_600_000,
+}
+
+function usable() {
+  return { ...USABLE, expires_at: Date.now() + 3_600_000 }
+}
+
+function delay(ms) {
+  return new Promise(resolve => setTimeout(resolve, ms))
+}
+
+test('R2 routes: a passive GET verifies the saved grant and returns credit without login', async () => {
+  const host = await startAccountHost({ token: usable() })
+  try {
+    const first = await host.get()
+    assert.equal(first.status, 200)
+    assert.equal(first.body.phase, 'signed-in')
+    assert.equal(first.body.remainingPercent, 99)
+    assert.equal(first.body.reauthorizationRequired, undefined)
+    assert.equal(host.counts.billing, 1, 'one authenticated read proves the grant')
+    const cached = await host.get()
+    assert.equal(cached.body.phase, 'signed-in')
+    assert.equal(host.counts.billing, 1, 'a cached read must not hit the provider again')
+  } finally {
+    await host.close()
+  }
+})
+
+test('R2 routes: two concurrent passive GETs join one provider read', async () => {
+  const waiters = []
+  const release = () => { while (waiters.length > 0) waiters.shift()() }
+  let billingCalls = 0
+  const host = await startAccountHost({
+    token: usable(),
+    billing: async (_request, response) => {
+      billingCalls += 1
+      await new Promise(resolve => waiters.push(resolve))
+      json(response, 200, { config: { creditUsagePercent: 1 } })
+    },
+  })
+  try {
+    // The startup verification may still be parked; it is not the subject.
+    for (let attempt = 0; attempt < 100 && waiters.length === 0; attempt += 1) await delay(10)
+    release()
+    await delay(30)
+    billingCalls = 0
+    const pending = [host.get(), host.get()]
+    for (let attempt = 0; attempt < 100 && billingCalls === 0; attempt += 1) await delay(10)
+    assert.equal(billingCalls, 1, `two polls started ${billingCalls} provider reads`)
+    release()
+    const [a, b] = await Promise.all(pending)
+    assert.equal(billingCalls, 1, 'the joined poll started a second provider read')
+    assert.equal(a.body.phase, 'signed-in')
+    assert.equal(b.body.phase, 'signed-in')
+    assert.equal(a.body.remainingPercent, 99)
+    assert.equal(b.body.remainingPercent, 99)
+  } finally {
+    release()
+    await host.close()
+  }
+})
+
+test('R2 routes: a 401 is a refused check, not a login and not an auto-loop', async () => {
+  const host = await startAccountHost({
+    token: usable(),
+    billing: (_request, response) => json(response, 401, { error: 'invalid_token' }),
+  })
+  try {
+    const first = await host.get()
+    assert.equal(first.body.phase, 'unverified')
+    assert.equal(first.body.remainingPercent, undefined)
+    assert.equal(first.body.reauthorizationRequired, undefined)
+    assert.equal(host.counts.billing, 1)
+    for (let index = 0; index < 3; index += 1) {
+      const again = await host.get()
+      assert.equal(again.body.phase, 'unverified')
+      assert.equal(again.body.remainingPercent, undefined)
+    }
+    assert.equal(host.counts.billing, 1, 'a refused generation was re-probed automatically')
+    const manual = await host.get('?refresh=1&retry=1')
+    assert.equal(manual.body.phase, 'unverified')
+    assert.equal(host.counts.billing, 2, 'the explicit retry must probe exactly once more')
+  } finally {
+    await host.close()
+  }
+})
+
+test('R2 routes: a billing 500 is unverified with a bounded retry, not a login', async () => {
+  const host = await startAccountHost({
+    token: usable(),
+    billing: (_request, response) => json(response, 500, { error: 'upstream' }),
+  })
+  try {
+    const first = await host.get()
+    assert.equal(first.body.phase, 'unverified')
+    assert.equal(first.body.usageUnavailable, true)
+    assert.equal(first.body.reauthorizationRequired, undefined)
+    assert.equal(first.body.remainingPercent, undefined)
+    assert.equal(host.counts.billing, 1)
+    await host.get()
+    await host.get()
+    assert.equal(host.counts.billing, 1, 'a failing generation must back off, not loop')
+  } finally {
+    await host.close()
+  }
+})
+
+test('R2 routes: Retry-After from a 429 is surfaced for the client backoff', async () => {
+  const host = await startAccountHost({
+    token: usable(),
+    billing: (_request, response) => json(response, 429, { error: 'rate_limited' }, { 'retry-after': '2' }),
+  })
+  try {
+    const first = await host.get()
+    assert.equal(first.body.phase, 'unverified')
+    assert.equal(first.body.retryAfterMs, 2000)
+    assert.equal(host.counts.billing, 1)
+    await host.get()
+    assert.equal(host.counts.billing, 1)
+  } finally {
+    await host.close()
+  }
+})
+
+test('R2 routes: an accepted credential with an unknown quota payload stays signed in', async () => {
+  const host = await startAccountHost({
+    token: usable(),
+    billing: (_request, response) => json(response, 200, { unexpected: true }),
+  })
+  try {
+    const first = await host.get()
+    assert.equal(first.body.phase, 'signed-in')
+    assert.equal(first.body.usageUnavailable, true)
+    assert.equal(first.body.reauthorizationRequired, undefined)
+    assert.equal(first.body.remainingPercent, undefined)
+    assert.equal(host.counts.billing, 1)
+  } finally {
+    await host.close()
+  }
+})
+
+test('R2 routes: no credential is the only passive login state', async () => {
+  const host = await startAccountHost({ token: null })
+  try {
+    const first = await host.get()
+    assert.equal(first.body.phase, 'signed-out')
+    assert.equal(first.body.reauthorizationRequired, undefined)
+    assert.equal(host.counts.billing, 0)
+  } finally {
+    await host.close()
+  }
+})
+
+test('R2 routes: a permanent refresh rejection retires and a newly installed generation recovers', async () => {
+  let tokenCalls = 0
+  const host = await startAccountHost({
+    token: {
+      access_token: 'A-access',
+      refresh_token: 'A-refresh',
+      expires_at: Date.now() + 3_600_000,
+      client_id: 'synthetic-client',
+    },
+    billing: (request, response) => String(request.headers.authorization) === 'Bearer B-access'
+      ? json(response, 200, { config: { creditUsagePercent: 1 } })
+      : json(response, 401, { error: 'invalid_token' }),
+    auth: (_request, body, response) => {
+      if (!body.includes('grant_type=refresh_token')) return json(response, 400, { error: 'unexpected' })
+      tokenCalls += 1
+      // Bootstrap refresh succeeds; the later account refresh is rejected.
+      if (tokenCalls === 1) return json(response, 200, { access_token: 'A-access', refresh_token: 'A-refresh', expires_in: 3600 })
+      return json(response, 400, { error: 'invalid_grant' })
+    },
+  })
+  try {
+    const retired = await host.get()
+    assert.equal(retired.body.phase, 'signed-out')
+    assert.equal(retired.body.reauthorizationRequired, true)
+    // A stale refusal must not be re-probed by passive polls.
+    const again = await host.get()
+    assert.equal(again.body.reauthorizationRequired, true)
+    // A different generation outside this session clears the old latch.
+    const authFile = join(host.home, '.grok-bridge', 'auth.json')
+    await mkdir(dirname(authFile), { recursive: true })
+    await writeFile(authFile, JSON.stringify({
+      access_token: 'B-access',
+      refresh_token: 'B-refresh',
+      expires_at: Date.now() + 3_600_000,
+    }))
+    const recovered = await host.get()
+    assert.equal(recovered.body.phase, 'signed-in', JSON.stringify(recovered.body))
+    assert.equal(recovered.body.reauthorizationRequired, undefined)
+    assert.equal(recovered.body.remainingPercent, 99)
+  } finally {
+    await host.close()
+  }
+})
+
+test('R2 routes: after a grant the passive GET reports reading-credit, then the credit', async () => {
+  const waiters = []
+  const release = () => { while (waiters.length > 0) waiters.shift()() }
+  const host = await startAccountHost({
+    token: null,
+    billing: async (_request, response) => {
+      await new Promise(resolve => waiters.push(resolve))
+      json(response, 200, { config: { creditUsagePercent: 1 } })
+    },
+    auth: (_request, body, response) => decodeURIComponent(body).includes('grant_type=urn:ietf:params:oauth:grant-type:device_code')
+      ? json(response, 200, { access_token: 'G-access', refresh_token: 'G-refresh', expires_in: 3600 })
+      : json(response, 400, { error: 'unexpected' }),
+  })
+  try {
+    const started = await host.post('/login', {})
+    assert.equal(started.body.phase, 'waiting')
+    await delay(1400)
+    // The grant completed and its credit read is in flight.
+    const pending = await host.get()
+    assert.equal(pending.body.phase, 'reading-credit', JSON.stringify(pending.body))
+    assert.equal(pending.body.usageUnavailable, undefined)
+    assert.equal(pending.body.reauthorizationRequired, undefined)
+    release()
+    await delay(100)
+    const settled = await host.get()
+    assert.equal(settled.body.phase, 'signed-in', JSON.stringify(settled.body))
+    assert.equal(settled.body.remainingPercent, 99)
+  } finally {
+    release()
+    await host.close()
+  }
+})
+
+test('R2 routes: the login POST starts one grant and never auto-logs-in afterwards', async () => {
+  const host = await startAccountHost({
+    token: null,
+    billing: (_request, response) => json(response, 200, { config: { creditUsagePercent: 1 } }),
+    auth: (_request, body, response) => {
+      if (decodeURIComponent(body).includes('grant_type=urn:ietf:params:oauth:grant-type:device_code')) {
+        return json(response, 200, { access_token: 'N-access', refresh_token: 'N-refresh', expires_in: 3600 })
+      }
+      return json(response, 400, { error: 'unexpected' })
+    },
+  })
+  try {
+    const started = await host.post('/login', {})
+    assert.equal(started.status, 200)
+    assert.equal(started.body.phase, 'waiting')
+    assert.equal(started.body.userCode, 'TEST-CODE')
+    assert.equal(host.counts.device, 1)
+    // The device poll finishes in the background; the passive route then sees
+    // the grant and reads credit without another login.
+    await delay(1400)
+    const afterGrant = await host.get()
+    assert.equal(afterGrant.body.phase, 'signed-in', JSON.stringify(afterGrant.body))
+    assert.equal(afterGrant.body.remainingPercent, 99)
+    assert.equal(host.counts.device, 1, 'a second device grant was minted')
+  } finally {
+    await host.close()
+  }
+})
