@@ -1,3 +1,4 @@
+import './isolate.mjs'
 /**
  * R5 narrow regressions.
  *
@@ -28,6 +29,7 @@ import {
   loadStoredTokens,
   refreshAccessTokenAfterUnauthorized,
   refreshStoredTokens,
+  rememberRejectedTokens,
 } from '../lib/oauth.js'
 
 const WORKER = fileURLToPath(new URL('./fixtures/r3-worker.mjs', import.meta.url))
@@ -657,6 +659,79 @@ test('R5.1 a refresh that returns the same access token does not clear the refus
     assert.notEqual(repeated.phase, 'signed-in')
     assert.equal(billingRequests, 3, 'a refused generation must not be re-probed on every poll')
     assert.equal(tokenRequests, 1)
+  } finally {
+    await closeServer(server)
+    await rm(home, { recursive: true, force: true })
+  }
+})
+
+test('UX-P1 a usable credential reports checking until the credit read commits', async () => {
+  const usable = { accessToken: 'live', refreshToken: 'refresh', expiresAt: Date.now() + 3_600_000, clientId: null, source: 'grok-bridge' }
+  let release
+  const gate = new Promise(resolve => { release = resolve })
+  let reads = 0
+  const session = new AccountSession(
+    configFor('/tmp', 'http://127.0.0.1:9'),
+    {
+      async loadTokens() { return usable },
+      async accessToken() { return usable.accessToken },
+      async refreshAfterUnauthorized() { throw new Error('refresh must not run for a usable token') },
+      async startDevice() { throw new Error('device grant must not start') },
+      async pollDevice() { throw new Error('unused') },
+      async open() { return false },
+      async applyDefault() { return 'unchanged' },
+      async readCredits() {
+        reads += 1
+        if (reads === 1) await gate
+        return { remainingPercent: 99, usedPercent: 1, plan: null, fetchedAt: Date.now() }
+      },
+    },
+    () => ({ baseURL: 'http://127.0.0.1:9', clientVersion: 'test', clientMode: 'cli' }),
+    undefined,
+  )
+  const pending = session.status(true)
+  for (let attempt = 0; attempt < 50 && reads === 0; attempt += 1) await delay(10)
+  assert.equal(reads, 1, 'the passive status read must start exactly one credit read')
+  const early = await session.preview()
+  assert.equal(early.phase, 'checking', `a pending read was published as ${early.phase}`)
+  assert.equal(early.reauthorizationRequired, undefined)
+  release()
+  const settled = await pending
+  assert.equal(settled.phase, 'signed-in')
+  assert.equal(settled.remainingPercent, 99)
+  assert.equal(reads, 1, 'settling the first read must not start another')
+})
+
+test('R2-03 a delayed success for a retired generation cannot resurrect it', { timeout: 20_000 }, async () => {
+  const home = await mkdtemp(join(tmpdir(), 'r2-stale-retired-'))
+  let release
+  const gate = new Promise(resolve => { release = resolve })
+  let billingEntered = false
+  const { server, base } = await listen(async (_request, _body, response) => {
+    billingEntered = true
+    await gate
+    json(response, 200, { config: { creditUsagePercent: 20 } })
+  })
+  try {
+    const config = configFor(home, base)
+    await writeFile(config.authFile, JSON.stringify({
+      access_token: 'stale-access', refresh_token: 'stale-refresh', expires_at: Date.now() + 3_600_000,
+    }))
+    const session = liveSession(config, base)
+    const pending = session.status(true)
+    for (let attempt = 0; attempt < 100 && !billingEntered; attempt += 1) await delay(10)
+    assert.equal(billingEntered, true)
+    // The store is retired while this read is still in flight.
+    await rm(config.authFile)
+    await rememberRejectedTokens(config, {
+      accessToken: 'stale-access', refreshToken: 'stale-refresh',
+      expiresAt: Date.now() + 3_600_000, clientId: null, source: 'grok-bridge',
+    })
+    release()
+    const settled = await pending
+    assert.notEqual(settled.phase, 'signed-in', JSON.stringify(settled))
+    assert.equal(settled.remainingPercent, undefined, 'a retired generation leaked a credit figure')
+    assert.notEqual(settled.reauthorizationRequired, true, 'a stale read invented a local retirement')
   } finally {
     await closeServer(server)
     await rm(home, { recursive: true, force: true })

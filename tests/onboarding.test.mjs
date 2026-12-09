@@ -1,3 +1,4 @@
+import './isolate.mjs'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdtemp, readFile, rm, access } from 'node:fs/promises'
