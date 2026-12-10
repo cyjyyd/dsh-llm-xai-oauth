@@ -73,162 +73,199 @@ window.__ModuleLoader__.load({
       return Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(1)
     }
 
-    function useAccount(pollMs, active = true) {
-      const [status, setStatus] = useState({ phase: 'checking' })
-      const [busy, setBusy] = useState(false)
-      const [failed, setFailed] = useState(false)
-      const statusRef = React.useRef(status)
-      // Monotonic ordering: a response may only be applied while it is newer
-      // than the last one applied, so a slow read can never overwrite a newer
-      // action result.
-      const issued = React.useRef(0)
-      const applied = React.useRef(0)
-      const pollRef = React.useRef(null)
-      const mountGeneration = React.useRef(0)
-      const busyGeneration = React.useRef(0)
-      statusRef.current = status
-      const apply = body => {
-        statusRef.current = body
-        setStatus(body)
+    // One shared account snapshot per page. The Models card and the composer
+    // dock are two consumers of the same Host/browser-client state, so they
+    // read the same accepted snapshot and share one poll loop. An accepted
+    // login/cancel result, or a later terminal read, reaches every mounted
+    // consumer without waiting for that surface's own 60/300 s timer. No
+    // upstream traffic is added: N consumers still produce one read per tick.
+    const account = {
+      snapshot: { phase: 'checking' },
+      failed: false,
+      subscribers: new Set(),
+      consumers: 0,
+      pollMs: 60000,
+      timer: 0,
+      controller: null,
+      readToken: 0,
+      issued: 0,
+      applied: 0,
+      failures: 0,
+      shortPolls: 0,
+    }
+
+    function accountNotify() {
+      for (const notify of account.subscribers) notify()
+    }
+
+    function accountClearTimer() {
+      if (account.timer !== 0) {
+        window.clearTimeout(account.timer)
+        account.timer = 0
       }
+    }
+
+    function accountDelay(body, failed) {
+      if (failed) return Math.min(30000, 5000 * 2 ** Math.min(account.failures, 3))
+      if (body.phase === 'waiting') return 2000
+      if (body.phase === 'checking' || body.phase === 'reading-credit') {
+        // Bounded: a short poll only while real progress is pending.
+        account.shortPolls += 1
+        return account.shortPolls <= 15 ? 2000 : 10000
+      }
+      account.shortPolls = 0
+      if (body.phase === 'unverified') {
+        if (typeof body.retryAfterMs === 'number') return Math.min(300000, body.retryAfterMs)
+        return Math.min(30000, 5000 * 2 ** Math.min(account.failures, 3))
+      }
+      if (body.phase === 'signed-in') {
+        if (body.usageUnavailable === true) return 15000
+        const used = typeof body.usedPercent === 'number' ? body.usedPercent : 0
+        const quiet = body.issue === 'quota-exhausted'
+          || (typeof body.resetsAt === 'number' && body.resetsAt > Date.now())
+        return quiet ? 300000 : used >= 80 ? 30000 : account.pollMs
+      }
+      return 60000
+    }
+
+    // One timer for the page, independent of how many surfaces are mounted.
+    function accountSetTimer(ms) {
+      accountClearTimer()
+      if (account.consumers === 0) return
+      account.timer = window.setTimeout(() => {
+        account.timer = 0
+        accountRead(false)
+      }, Math.max(250, ms))
+    }
+
+    function accountApply(body, failed) {
+      if (body !== undefined) account.snapshot = body
+      account.failed = failed
+      accountNotify()
+    }
+
+    function accountRead(manual) {
+      if (account.consumers === 0) return
+      accountClearTimer()
+      if (account.controller !== null) {
+        account.controller.abort()
+        account.controller = null
+      }
+      const ticket = ++account.issued
+      const token = ++account.readToken
+      const attempt = new AbortController()
+      account.controller = attempt
+      let failed = false
+      const url = manual ? accountUrl('', '?refresh=1&retry=1') : accountUrl('')
+      fetch(url, { headers: { accept: 'application/json' }, signal: attempt.signal })
+        .then(response => response.json().then(body => ({ ok: response.ok, body })).catch(() => null))
+        .then(result => {
+          if (token !== account.readToken || attempt.signal.aborted) return
+          if (result === null || !result.ok || !result.body || typeof result.body.phase !== 'string') {
+            account.failures += 1
+            failed = true
+            accountApply(undefined, true)
+            return
+          }
+          if (result.body.phase !== 'unverified') account.failures = 0
+          if (ticket < account.applied) return
+          account.applied = ticket
+          accountApply(result.body, false)
+        })
+        .catch(() => {
+          if (token !== account.readToken || attempt.signal.aborted) return
+          account.failures += 1
+          failed = true
+          accountApply(undefined, true)
+        })
+        .finally(() => {
+          if (account.controller === attempt) account.controller = null
+          if (token === account.readToken) accountSetTimer(accountDelay(account.snapshot, failed))
+        })
+    }
+
+    function accountPost(path) {
+      const ticket = ++account.issued
+      accountApply(undefined, false)
+      return fetch(accountUrl(path), {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', accept: 'application/json' },
+        body: '{}',
+      })
+        .then(response => response.json().then(body => ({ ok: response.ok, body })))
+        .then(result => {
+          if (ticket < account.applied) return
+          account.applied = ticket
+          if (result.body && typeof result.body.phase === 'string') accountApply(result.body, !result.ok)
+          else accountApply(undefined, !result.ok)
+        })
+        .catch(() => {
+          if (ticket >= account.applied) accountApply(undefined, true)
+        })
+        .finally(() => {
+          if (account.consumers !== 0) accountSetTimer(accountDelay(account.snapshot, false))
+        })
+    }
+
+    function accountAcquire(pollMs) {
+      if (account.consumers === 0) {
+        account.pollMs = pollMs
+        account.failures = 0
+        account.shortPolls = 0
+        account.consumers = 1
+        accountRead(false)
+      } else {
+        account.consumers += 1
+      }
+      return () => {
+        account.consumers -= 1
+        if (account.consumers > 0) return
+        account.consumers = 0
+        accountClearTimer()
+        if (account.controller !== null) {
+          account.controller.abort()
+          account.controller = null
+        }
+        // Fence any completion that is still queued for this teardown.
+        account.readToken += 1
+      }
+    }
+
+    function useAccount(pollMs, active = true) {
+      const [state, setState] = useState(() => ({ status: account.snapshot, failed: account.failed }))
+      const [busy, setBusy] = useState(false)
+      const mounted = React.useRef(true)
+      const actions = React.useRef(0)
+      useEffect(() => () => { mounted.current = false }, [])
       useEffect(() => {
         if (!active) return undefined
-        let stopped = false
-        let timer = 0
-        let controller = null
-        let readToken = 0
-        let failures = 0
-        let shortPolls = 0
-        const state = { stopped: false, generation: ++mountGeneration.current }
-        if (busyGeneration.current !== state.generation) setBusy(false)
-        pollRef.current = state
-        const isCurrent = () => !stopped && pollRef.current === state
-        const clearTimer = () => {
-          if (timer !== 0) {
-            window.clearTimeout(timer)
-            timer = 0
-          }
+        const listener = () => {
+          if (!mounted.current) return
+          setState({ status: account.snapshot, failed: account.failed })
         }
-        const abortRead = () => {
-          if (controller !== null) {
-            controller.abort()
-            controller = null
-          }
-        }
-        // One timer per mount generation: a late completion can never leave a
-        // second polling chain behind, which is what made the page freeze.
-        const setTimer = ms => {
-          clearTimer()
-          if (!isCurrent()) return
-          timer = window.setTimeout(() => { timer = 0; runRead(false) }, Math.max(250, ms))
-        }
-        const delayFor = (body, failed) => {
-          if (failed) return Math.min(30000, 5000 * 2 ** Math.min(failures, 3))
-          if (body.phase === 'waiting') return 2000
-          if (body.phase === 'checking' || body.phase === 'reading-credit') {
-            // Bounded: a short poll only while real progress is pending.
-            shortPolls += 1
-            return shortPolls <= 15 ? 2000 : 10000
-          }
-          shortPolls = 0
-          if (body.phase === 'unverified') {
-            if (typeof body.retryAfterMs === 'number') return Math.min(300000, body.retryAfterMs)
-            return Math.min(30000, 5000 * 2 ** Math.min(failures, 3))
-          }
-          if (body.phase === 'signed-in') {
-            if (body.usageUnavailable === true) return 15000
-            const used = typeof body.usedPercent === 'number' ? body.usedPercent : 0
-            const quiet = body.issue === 'quota-exhausted'
-              || (typeof body.resetsAt === 'number' && body.resetsAt > Date.now())
-            return quiet ? 300000 : used >= 80 ? 30000 : pollMs
-          }
-          return 60000
-        }
-        function runRead(manual) {
-          if (!isCurrent()) return
-          abortRead()
-          const ticket = ++issued.current
-          const token = ++readToken
-          const attempt = new AbortController()
-          controller = attempt
-          let failed = false
-          const url = manual ? accountUrl('', '?refresh=1&retry=1') : accountUrl('')
-          fetch(url, { headers: { accept: 'application/json' }, signal: attempt.signal })
-            .then(response => response.json().then(body => ({ ok: response.ok, body })).catch(() => null))
-            .then(result => {
-              if (!isCurrent() || token !== readToken || attempt.signal.aborted) return
-              if (result === null || !result.ok || !result.body || typeof result.body.phase !== 'string') {
-                failures += 1
-                failed = true
-                setFailed(true)
-                return
-              }
-              if (result.body.phase !== 'unverified') failures = 0
-              if (ticket < applied.current) return
-              applied.current = ticket
-              apply(result.body)
-              setFailed(false)
-            })
-            .catch(() => {
-              if (!isCurrent() || token !== readToken || attempt.signal.aborted) return
-              failures += 1
-              failed = true
-              setFailed(true)
-            })
-            .finally(() => {
-              if (controller === attempt) controller = null
-              if (isCurrent() && token === readToken) setTimer(delayFor(statusRef.current, failed))
-            })
-        }
-        Object.assign(state, {
-          retry: () => { failures = 0; shortPolls = 0; clearTimer(); runRead(true) },
-          reschedule: () => setTimer(delayFor(statusRef.current, false)),
-        })
-        runRead(false)
+        listener()
+        account.subscribers.add(listener)
+        const release = accountAcquire(pollMs)
         return () => {
-          stopped = true
-          if (pollRef.current === state) pollRef.current = null
-          clearTimer()
-          abortRead()
+          account.subscribers.delete(listener)
+          release()
         }
       }, [active, pollMs])
       const post = path => {
-        const ticket = ++issued.current
-        const state = pollRef.current
-        const generation = state === null ? -1 : state.generation
-        busyGeneration.current = generation
+        if (!mounted.current) return
+        const ticket = ++actions.current
         setBusy(true)
-        setFailed(false)
-        fetch(accountUrl(path), {
-          method: 'POST',
-          headers: { 'content-type': 'application/json', accept: 'application/json' },
-          body: '{}',
+        accountPost(path).finally(() => {
+          if (mounted.current && actions.current === ticket) setBusy(false)
         })
-          .then(response => response.json().then(body => ({ ok: response.ok, body })))
-          .then(result => {
-            const current = pollRef.current
-            if (current === null || current.generation !== generation) return
-            if (ticket < applied.current) return
-            applied.current = ticket
-            if (result.body && typeof result.body.phase === 'string') apply(result.body)
-            setFailed(!result.ok)
-          })
-          .catch(() => {
-            const current = pollRef.current
-            if (current !== null && current.generation === generation) setFailed(true)
-          })
-          .finally(() => {
-            const current = pollRef.current
-            if (current === null || current.generation !== generation) return
-            setBusy(false)
-            current.reschedule()
-          })
       }
       const retry = () => {
-        const state = pollRef.current
-        if (state !== null && !state.stopped) state.retry()
+        account.failures = 0
+        account.shortPolls = 0
+        accountClearTimer()
+        accountRead(true)
       }
-      return { status, busy, failed, post, retry }
+      return { status: state.status, busy, failed: state.failed, post, retry }
     }
 
     function buttonStyle(primary) {
