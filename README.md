@@ -92,9 +92,9 @@ Desktop and Web render the same page, so the steps are the same. After installin
 3. Choose **Open authorization page** and confirm SuperGrok / X Premium at xAI. The card then reads *Signed in · remaining xx%*.
 4. Return to any conversation. Under the composer, beside the context meter, the **SuperGrok remaining credit** bar appears. Green means plenty remains, yellow means about half is used, and red means it is nearly exhausted.
 
-![SuperGrok sign-in card at the bottom of Models settings](docs/desktop-models.png)
+![SuperGrok sign-in card at the bottom of Models settings](https://raw.githubusercontent.com/cyjyyd/dsh-llm-xai-oauth/3d7fbb076a331e7dd556f639205bb9e17a5b2a7d/docs/desktop-models.png)
 
-![SuperGrok remaining-credit bar under the composer](docs/desktop-quota.png)
+![SuperGrok remaining-credit bar under the composer](https://raw.githubusercontent.com/cyjyyd/dsh-llm-xai-oauth/3d7fbb076a331e7dd556f639205bb9e17a5b2a7d/docs/desktop-quota.png)
 
 The screenshots are from Desktop 0.2.2. Web uses the same Settings → Models page and the same composer dock.
 
@@ -106,6 +106,17 @@ Install it in the profile that owns the window:
 | Web | `dsh plugin --profile web add dsh-llm-xai-oauth@latest`, restart Web, then open **Settings → Models**. |
 
 The token is still written only to `~/.grok-bridge/auth.json` on this machine. The credit bar appears under the composer only while the current session selects the `xai` route, and only then asks the local Host for status about once a minute (every 30 seconds after 80% of the credit is used, every 2 seconds while a code is waiting). The payload is the phase, user code, verification URL, and remaining percent only — **never** the access or refresh token. `/xai-login` and `/xai-usage` do the same thing from a session. They are for a person; the model cannot call them.
+
+### Account state across Models and the composer
+
+Both surfaces view one account snapshot per page. A login, cancel, or terminal
+refresh started in **Settings → Models** reaches the composer capsule
+immediately, and a capsule action reaches the card, without waiting for the
+other surface's own 60/300 s timer. While both are mounted they share one poll
+loop, so the provider cadence does not increase: 2 s while a device code is
+waiting, 60 s normally, and 300 s when the current billing period ends in the
+future. Synchronization is per page (one browser client); cross-tab,
+cross-window, and server push are not provided.
 
 The credit endpoint is unofficial. When it cannot be read, both the settings card and the composer say credit is temporarily unavailable, and chat keeps working. Without a GUI, the CLI login below still works. On Desktop and Web, use the card above instead. `npx dsh-llm-xai-oauth login` installs its own dependencies; do not run this CLI by hand from the profile `node_modules`, because a profile does not install the host packages.
 
@@ -227,7 +238,7 @@ journalctl --user -u dsh-llm-xai-oauth.service -n 50
 If a previous process was killed while writing the token store, the store can be
 left locked. The plugin reports the exact `refresh.lock` path and never removes
 it automatically; follow
-[docs/manual-lock-recovery.md](docs/manual-lock-recovery.md). Automatic crash
+[docs/manual-lock-recovery.md](https://github.com/cyjyyd/dsh-llm-xai-oauth/blob/3d7fbb076a331e7dd556f639205bb9e17a5b2a7d/docs/manual-lock-recovery.md). Automatic crash
 recovery is deferred to a separately approved change.
 
 `HTTPS_PROXY` / `HTTP_PROXY` apply to login, refresh, and chat.

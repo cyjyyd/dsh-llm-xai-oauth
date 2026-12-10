@@ -1,8 +1,9 @@
 # Release notes — 0.5.0 (0.5 line)
 
-Status: release candidate prepared from the frozen 0.5.0 implementation. Not
-published to npm and not tagged until the Owner signs off. This is a separate
-release from 0.4.4 and must not be mixed with the 0.4 line.
+Status: release candidate prepared from the accepted P4 0.5.0 implementation
+(`3d7fbb076a331e7dd556f639205bb9e17a5b2a7d`, parent `2b63b4c9…`). Not published
+to npm and not tagged until the Owner signs off. This is a separate release from
+the 0.4 line and must not be mixed with it.
 
 ## What this release is
 
@@ -26,6 +27,20 @@ work as 0.4.4.
   value; the last successful read stays visible as stale/with its own
   timestamp.
 - Layout, wording surfaces, and the 0.4.4 sign-in flow are otherwise unchanged.
+
+## Shared account state (P4)
+
+- The Models card and the composer account capsule consume one account snapshot
+  per page from a single coordinator. A login, cancel, or terminal refresh on
+  either surface reaches the other immediately, without waiting for that
+  surface's own 60/300 s timer.
+- Two mounted surfaces still share one poll loop; the 2 s waiting poll, the
+  60 s normal cadence, the 300 s future-`resetsAt` cadence, high-usage 30 s,
+  server backoff, and manual `retry=1` remain unchanged. No provider read is
+  added merely to synchronize the UI.
+- Lifecycle, ticket ordering, stale-read fencing, and stop-on-last-unmount are
+  preserved. Scope is same-page / same browser client; cross-tab, cross-window,
+  and server push are not provided.
 
 ## Credential integrity (same core as 0.4.4)
 
@@ -70,8 +85,10 @@ deferred to a separately approved change.
 
 ## Verification for this release candidate
 
-- `npm ci`, `tsc` build/typecheck, and the full `node --test` suite (135 tests)
+- `npm ci`, `tsc` build/typecheck, and the full `node --test` suite (175 tests)
   pass locally and in the Windows + Linux CI matrix.
+- P4 RED/GREEN on the isolated official Web bench: frozen dock times out,
+  candidate converges in 582 ms after return with 0 extra account GETs.
 - `npm pack` / `npm publish --dry-run` content and integrity are recorded in the
   release handoff; nothing is published from this repository without Owner
   approval.

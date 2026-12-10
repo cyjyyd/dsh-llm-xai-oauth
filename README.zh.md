@@ -84,9 +84,9 @@ Desktop 和 Web 用的是同一套页面，操作完全相同。装好并重启�
 3. 再点 **打开授权页面**，在 xAI 页面确认 SuperGrok / X Premium。确认后卡片变成「已登录 · 剩余 xx%」。
 4. 回到任意会话。输入框下方、上下文占用旁边会出现 **SuperGrok 剩余额度**。绿色表示剩余充足，大约用掉一半时变黄，接近用尽时变红。
 
-![模型设置页底部的 SuperGrok 登录卡片](docs/desktop-models.png)
+![模型设置页底部的 SuperGrok 登录卡片](https://raw.githubusercontent.com/cyjyyd/dsh-llm-xai-oauth/3d7fbb076a331e7dd556f639205bb9e17a5b2a7d/docs/desktop-models.png)
 
-![输入框下方的 SuperGrok 剩余额度条](docs/desktop-quota.png)
+![输入框下方的 SuperGrok 剩余额度条](https://raw.githubusercontent.com/cyjyyd/dsh-llm-xai-oauth/3d7fbb076a331e7dd556f639205bb9e17a5b2a7d/docs/desktop-quota.png)
 
 上图来自 Desktop 0.2.2。Web 的 **设置 → 模型** 和输入框下方是同一套组件，位置相同。当前会话如果仍显示 256K，是这次进程启动前写下的记录；重启 Desktop 后，下一次请求会写成 500K。已打开的旧会话不会自己改掉。
 
@@ -98,6 +98,10 @@ Desktop 和 Web 用的是同一套页面，操作完全相同。装好并重启�
 | Web | `dsh plugin --profile web add dsh-llm-xai-oauth@latest`，重启 Web 后再打开 **设置 → 模型**。 |
 
 登录成功后，token 仍只写在本机 `~/.grok-bridge/auth.json`。只有当前会话选择 `xai` 路由时，输入框下方才显示额度条，并每分钟向本机 Host 拉一次状态（额度用到 80% 以后改为 30 秒，等待授权时 2 秒）。返回给页面的内容只有登录阶段、用户码、授权地址和剩余百分比，**不包含** access token 或 refresh token。会话里也可以输入 `/xai-login` 和 `/xai-usage`，这两条命令只给人用，模型调不到。
+
+### Models 卡片与 Composer 的账户状态
+
+两个界面共享同一页面的一份账户快照。在 **设置 → 模型** 里发起的登录、取消或终态刷新会立即同步到输入框下方的额度胶囊，胶囊发起的操作也会同步回卡片，无需等待另一个界面自己的 60/300 秒定时器。两个界面同时挂载时共用一条轮询，provider 请求频率不会增加：等待设备码时 2 秒，正常 60 秒，当前计费周期在未来结束时 300 秒。同步只发生在同一页面（同一浏览器客户端）；不提供跨标签页、跨窗口或服务端推送。
 
 额度来自非官方接口。读不到时，设置卡片和输入框下方都显示「额度暂时无法读取」，不影响对话。没有图形界面时，命令行登录仍然可用。Desktop 和 Web 请优先用上面的卡片。`npx dsh-llm-xai-oauth login` 会自己准备依赖；不要到 profile 的 `node_modules` 里手跑这份 CLI，因为 profile 不安装宿主依赖。
 
@@ -221,7 +225,7 @@ journalctl --user -u dsh-llm-xai-oauth.service -n 50
 
 如果上一个进程在写 token 存储时被强制结束，存储可能留下锁文件。插件会报告确切的 `refresh.lock`
 路径，且不会自动删除；请按
-[docs/manual-lock-recovery.md](docs/manual-lock-recovery.md) 人工恢复。自动崩溃恢复已延期到单独评审的改动。
+[docs/manual-lock-recovery.md](https://github.com/cyjyyd/dsh-llm-xai-oauth/blob/3d7fbb076a331e7dd556f639205bb9e17a5b2a7d/docs/manual-lock-recovery.md) 人工恢复。自动崩溃恢复已延期到单独评审的改动。
 
 代理：`HTTPS_PROXY` / `HTTP_PROXY` 对登录、刷新、对话都生效。
 
