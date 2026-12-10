@@ -84,9 +84,9 @@ Desktop 和 Web 用的是同一套页面，操作完全相同。装好并重启�
 3. 再点 **打开授权页面**，在 xAI 页面确认 SuperGrok / X Premium。确认后卡片变成「已登录 · 剩余 xx%」。
 4. 回到任意会话。输入框下方、上下文占用旁边会出现 **SuperGrok 剩余额度**。绿色表示剩余充足，大约用掉一半时变黄，接近用尽时变红。
 
-![模型设置页底部的 SuperGrok 登录卡片](docs/desktop-models.png)
+![模型设置页底部的 SuperGrok 登录卡片](https://raw.githubusercontent.com/cyjyyd/dsh-llm-xai-oauth/3d7fbb076a331e7dd556f639205bb9e17a5b2a7d/docs/desktop-models.png)
 
-![输入框下方的 SuperGrok 剩余额度条](docs/desktop-quota.png)
+![输入框下方的 SuperGrok 剩余额度条](https://raw.githubusercontent.com/cyjyyd/dsh-llm-xai-oauth/3d7fbb076a331e7dd556f639205bb9e17a5b2a7d/docs/desktop-quota.png)
 
 上图来自 Desktop 0.2.2。Web 的 **设置 → 模型** 和输入框下方是同一套组件，位置相同。当前会话如果仍显示 256K，是这次进程启动前写下的记录；重启 Desktop 后，下一次请求会写成 500K。已打开的旧会话不会自己改掉。
 
@@ -225,7 +225,7 @@ journalctl --user -u dsh-llm-xai-oauth.service -n 50
 
 如果上一个进程在写 token 存储时被强制结束，存储可能留下锁文件。插件会报告确切的 `refresh.lock`
 路径，且不会自动删除；请按
-[docs/manual-lock-recovery.md](docs/manual-lock-recovery.md) 人工恢复。自动崩溃恢复已延期到单独评审的改动。
+[docs/manual-lock-recovery.md](https://github.com/cyjyyd/dsh-llm-xai-oauth/blob/3d7fbb076a331e7dd556f639205bb9e17a5b2a7d/docs/manual-lock-recovery.md) 人工恢复。自动崩溃恢复已延期到单独评审的改动。
 
 代理：`HTTPS_PROXY` / `HTTP_PROXY` 对登录、刷新、对话都生效。
 
