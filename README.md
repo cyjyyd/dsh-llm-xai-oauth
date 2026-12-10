@@ -92,9 +92,9 @@ Desktop and Web render the same page, so the steps are the same. After installin
 3. Choose **Open authorization page** and confirm SuperGrok / X Premium at xAI. The card then reads *Signed in · remaining xx%*.
 4. Return to any conversation. Under the composer, beside the context meter, the **SuperGrok remaining credit** bar appears. Green means plenty remains, yellow means about half is used, and red means it is nearly exhausted.
 
-![SuperGrok sign-in card at the bottom of Models settings](docs/desktop-models.png)
+![SuperGrok sign-in card at the bottom of Models settings](https://raw.githubusercontent.com/cyjyyd/dsh-llm-xai-oauth/b6fde8c2fae06d3e58a5bb1dd63089e8c7eca9ab/docs/desktop-models.png)
 
-![SuperGrok remaining-credit bar under the composer](docs/desktop-quota.png)
+![SuperGrok remaining-credit bar under the composer](https://raw.githubusercontent.com/cyjyyd/dsh-llm-xai-oauth/b6fde8c2fae06d3e58a5bb1dd63089e8c7eca9ab/docs/desktop-quota.png)
 
 The screenshots are from Desktop 0.2.2. Web uses the same Settings → Models page and the same composer dock.
 
@@ -238,7 +238,7 @@ journalctl --user -u dsh-llm-xai-oauth.service -n 50
 If a previous process was killed while writing the token store, the store can be
 left locked. The plugin reports the exact `refresh.lock` path and never removes
 it automatically; follow
-[docs/manual-lock-recovery.md](docs/manual-lock-recovery.md). Automatic crash
+[docs/manual-lock-recovery.md](https://github.com/cyjyyd/dsh-llm-xai-oauth/blob/b6fde8c2fae06d3e58a5bb1dd63089e8c7eca9ab/docs/manual-lock-recovery.md). Automatic crash
 recovery is deferred to a separately approved change.
 
 `HTTPS_PROXY` / `HTTP_PROXY` apply to login, refresh, and chat.
