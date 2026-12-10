@@ -107,6 +107,17 @@ Install it in the profile that owns the window:
 
 The token is still written only to `~/.grok-bridge/auth.json` on this machine. The credit bar appears under the composer only while the current session selects the `xai` route, and only then asks the local Host for status about once a minute (every 30 seconds after 80% of the credit is used, every 2 seconds while a code is waiting). The payload is the phase, user code, verification URL, and remaining percent only — **never** the access or refresh token. `/xai-login` and `/xai-usage` do the same thing from a session. They are for a person; the model cannot call them.
 
+### Account state across Models and the composer
+
+Both surfaces view one account snapshot per page. A login, cancel, or terminal
+refresh started in **Settings → Models** reaches the composer dock immediately,
+and a dock action reaches the card, without waiting for the other surface's own
+60/300 s timer. While both are mounted they share one poll loop, so the provider
+cadence does not increase: 2 s while a device code is waiting, 60 s normally,
+and 300 s when the current billing period ends in the future. Synchronization is
+per page (one browser client); cross-tab, cross-window, and server push are not
+provided.
+
 The credit endpoint is unofficial. When it cannot be read, both the settings card and the composer say credit is temporarily unavailable, and chat keeps working. Without a GUI, the CLI login below still works. On Desktop and Web, use the card above instead. `npx dsh-llm-xai-oauth login` installs its own dependencies; do not run this CLI by hand from the profile `node_modules`, because a profile does not install the host packages.
 
 ### Windows: standalone visual guide
