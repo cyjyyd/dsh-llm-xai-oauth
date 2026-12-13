@@ -236,6 +236,24 @@ export async function readCreditSnapshot(
   return (await readCreditsDetailed(baseURL, token, clientVersion, clientMode, signal)).snapshot
 }
 
+/**
+ * Prove an access-only grant with one bounded authenticated read.
+ *
+ * Authorization evidence is the server-accepted response; a missing or
+ * unrecognized quota payload is a separate state and must not reject a valid
+ * token. Used by both the CLI bootstrap and the plugin's startup verifier.
+ */
+export async function verifyAccessOnlyGrant(
+  baseURL: string,
+  token: string,
+  clientVersion: string,
+  clientMode: string,
+  signal?: AbortSignal,
+): Promise<void> {
+  const outcome = await readCreditsDetailed(baseURL, token, clientVersion, clientMode, signal)
+  if (!outcome.accepted) throw new Error('the xAI endpoint did not accept the saved access token')
+}
+
 export class CreditUnauthorized extends Error {
   constructor(detail = '') {
     super(detail === '' ? 'xAI billing refused the access token' : detail)

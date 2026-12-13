@@ -26,7 +26,7 @@ import {
   mergeXaiCatalog,
 } from './adapter.js'
 import type { XaiCatalogModel, XaiConnectionOptions } from './adapter.js'
-import { createAccountSession, readCreditSnapshot } from './account.js'
+import { createAccountSession, verifyAccessOnlyGrant } from './account.js'
 import type { AccountSession, PublicAccountStatus } from './account.js'
 import { bootstrapXaiOAuth } from './bootstrap.js'
 import {
@@ -302,6 +302,21 @@ export function resolveAdapterOptions(config: Config): XaiConnectionOptions {
   }
 }
 
+/**
+ * Announce a committed live-catalog update. Cordis 0.3.0 runs every listener
+ * and aggregates synchronous failures; the catalog has already been updated,
+ * so a listener failure is logged as such instead of surfacing as a catalog
+ * fetch failure.
+ */
+export function notifyModelsUpdated(ctx: Context): void {
+  try {
+    ;(ctx as unknown as { emit: (event: string, provider: string) => void }).emit('llm/models-updated', PROVIDER)
+  } catch (error: unknown) {
+    ctx.logger.warn('llm-xai-oauth: model catalog updated, but a listener threw')
+    ctx.logger.warn(error)
+  }
+}
+
 export async function apply(ctx: Context, config: Config): Promise<void> {
   const oauth = defaultOAuthConfig()
 
@@ -336,13 +351,14 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
         return
       }
       const connection = options()
-      const snapshot = await readCreditSnapshot(
+      // Authorization and quota are separate evidence: an accepted 2xx read
+      // proves the access-only grant even if the quota payload is unusable.
+      await verifyAccessOnlyGrant(
         connection.baseURL,
         candidate.accessToken,
         connection.clientVersion,
         connection.clientMode,
       )
-      if (snapshot === null) throw new Error('the xAI endpoint did not confirm the saved access token')
     },
   }).catch((error: unknown) => {
     ctx.logger.warn('llm-xai-oauth: startup token search / login did not finish')
@@ -427,7 +443,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
     liveCatalog = mergeXaiCatalog(connection.models, listed)
     // 0.2.2 declared this event so consumers reload `listModels()`; older hosts
     // do not declare it, and an unknown event is a no-op there.
-    ;(ctx as { emit: (event: string, provider: string) => void }).emit('llm/models-updated', PROVIDER)
+    notifyModelsUpdated(ctx)
   }
   let registeredPolicy = options().retryPolicy
   const ensureRegistrationFacts = (): void => {

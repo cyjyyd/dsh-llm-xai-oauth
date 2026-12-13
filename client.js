@@ -127,6 +127,9 @@ window.__ModuleLoader__.load({
       readToken: 0,
       issued: 0,
       applied: 0,
+      mutation: 0,
+      mutationApplied: 0,
+      posting: 0,
       failures: 0,
       shortPolls: 0,
     }
@@ -168,7 +171,7 @@ window.__ModuleLoader__.load({
     // One timer for the page, independent of how many surfaces are mounted.
     function accountSetTimer(ms) {
       accountClearTimer()
-      if (account.consumers === 0) return
+      if (account.consumers === 0 || account.posting > 0) return
       account.timer = window.setTimeout(() => {
         account.timer = 0
         accountRead(false)
@@ -182,7 +185,7 @@ window.__ModuleLoader__.load({
     }
 
     function accountRead(manual) {
-      if (account.consumers === 0) return
+      if (account.consumers === 0 || account.posting > 0) return
       accountClearTimer()
       if (account.controller !== null) {
         account.controller.abort()
@@ -222,7 +225,17 @@ window.__ModuleLoader__.load({
     }
 
     function accountPost(path) {
-      const ticket = ++account.issued
+      const mutation = ++account.mutation
+      account.posting += 1
+      accountClearTimer()
+      // A mutation owns the transition: cancel and fence any read already in
+      // flight, and keep the poll loop paused until the POST settles so a GET
+      // cannot take a newer ticket and discard the action result.
+      if (account.controller !== null) {
+        account.controller.abort()
+        account.controller = null
+      }
+      account.readToken += 1
       accountApply(undefined, false)
       return fetch(accountUrl(path), {
         method: 'POST',
@@ -231,16 +244,19 @@ window.__ModuleLoader__.load({
       })
         .then(response => response.json().then(body => ({ ok: response.ok, body })))
         .then(result => {
-          if (ticket < account.applied) return
-          account.applied = ticket
+          if (mutation < account.mutationApplied) return
+          account.mutationApplied = mutation
           if (result.body && typeof result.body.phase === 'string') accountApply(result.body, !result.ok)
           else accountApply(undefined, !result.ok)
         })
         .catch(() => {
-          if (ticket >= account.applied) accountApply(undefined, true)
+          if (mutation >= account.mutationApplied) accountApply(undefined, true)
         })
         .finally(() => {
-          if (account.consumers !== 0) accountSetTimer(accountDelay(account.snapshot, false))
+          account.posting = Math.max(0, account.posting - 1)
+          if (account.posting === 0 && account.consumers !== 0) {
+            accountSetTimer(accountDelay(account.snapshot, false))
+          }
         })
     }
 

@@ -8,7 +8,7 @@ import { canPromptLogin, loginDisabledByEnv, loginPrefersVisual, runDeviceLogin 
 import { runVisualDeviceLogin } from './onboarding.js'
 import { DEFAULT_CLIENT_MODE, DEFAULT_CLIENT_VERSION, DEFAULT_UPSTREAM_BASE, loadStoredTokens, refreshStoredTokens, tokenFreshness } from './oauth.js'
 import { isPermanentRefreshRejection } from './errors.js'
-import { CreditUnauthorized, readCreditSnapshot } from './account.js'
+import { CreditUnauthorized, verifyAccessOnlyGrant } from './account.js'
 import { homedir } from 'node:os'
 import type { OAuthConfig, StoredTokens } from './oauth.js'
 
@@ -108,13 +108,12 @@ export async function bootstrapXaiOAuth(
         // An access-only grant cannot be refreshed. Prove it with one bounded
         // authenticated read instead of treating the missing grant as a
         // network failure, which would reject a perfectly valid token.
-        const snapshot = await readCreditSnapshot(
+        await verifyAccessOnlyGrant(
           options.upstreamBase ?? DEFAULT_UPSTREAM_BASE,
           candidate.accessToken,
           DEFAULT_CLIENT_VERSION,
           DEFAULT_CLIENT_MODE,
         )
-        if (snapshot === null) throw new Error('the xAI endpoint did not confirm the saved access token')
       })
       try {
         await verify(tokens)

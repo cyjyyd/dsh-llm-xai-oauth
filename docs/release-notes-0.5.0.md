@@ -24,6 +24,19 @@ work as 0.4.4.
   implementation bytes are unchanged.
 - Host Node floor: DSH `0.3.0` requires Node.js `^24.22.3 || >=26.13.1`; 0.2.x
   hosts keep the plugin's `>=22.19` floor. The CI matrix now runs Node 26.13.1.
+- Cordis 0.3.0 runs every `ctx.emit()` listener and aggregates synchronous
+  listener failures. The live-catalog path now logs a listener failure
+  separately, so a throwing `llm/models-updated` consumer can no longer be
+  reported as "catalog unavailable" after the catalog was already updated.
+- The login POST now owns the transition: it pauses the shared poll loop,
+  aborts/fences an in-flight read, and uses a mutation generation so a later
+  GET can never discard the accepted device-code result.
+- Access-only grants are verified by a shared `verifyAccessOnlyGrant` (one
+  server-accepted read), not by a non-null quota snapshot. A credential the
+  server accepts with an unreadable quota now proves authorization, sets the
+  default model and lets the CLI exit successfully; quota availability remains
+  a separate state. Both the CLI bootstrap and the plugin startup verifier use
+  it.
 - The 0.3.0 Web UI smoke is recorded in the release handoff; the client bundle
   uses unchanged React 18/19-compatible hooks and the slot names still shipped
   by 0.3.0.
@@ -105,9 +118,9 @@ deferred to a separately approved change.
 
 ## Verification for this release candidate
 
-- `npm ci`, `tsc` build/typecheck, and the full `node --test` suite (175 tests)
-  pass locally and in the Windows + Linux CI matrix (Node 26.13.1), against
-  `@deepseek-ai/dsh-*@0.3.0-rc.1`. Test files run with `--test-concurrency=1`
+- `npm ci`, `tsc` build/typecheck, and the full `node --test` suite (180 tests)
+  pass locally and in the Windows + Linux CI matrix (Node 26.13.1, DSH
+  `0.3.0-rc.1` dependencies). Test files run with `--test-concurrency=1`
   because the known R5-01 lock-race test is sensitive to CPU contention; no test
   is skipped or changed.
 - P4 RED/GREEN on the isolated official Web bench: frozen dock times out,

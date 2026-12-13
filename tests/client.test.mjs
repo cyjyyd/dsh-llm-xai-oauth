@@ -222,7 +222,7 @@ async function flush(ms = 0) {
 function controlledFetch() {
   const calls = []
   const fetchImpl = (url, init = {}) => new Promise((resolve, reject) => {
-    calls.push({ url, method: init.method ?? 'GET', resolve, reject })
+    calls.push({ url, method: init.method ?? 'GET', signal: init.signal, resolve, reject })
   })
   return { calls, fetchImpl }
 }
@@ -890,4 +890,69 @@ test('P4 a remounted dock sees a pending grant created while it was unmounted', 
   assert.equal(calls.length, 2, 'the remount re-read instead of consuming the shared snapshot')
   card.unmount()
   dock.unmount()
+})
+
+test('P2-01 a login POST pauses polling and fences the read it replaces', async () => {
+  const timers = manualTimers()
+  const { calls, fetchImpl } = controlledFetch()
+  const { runtime, registered, ctx } = await loadModule({ timers, fetchImpl })
+  const LoginCard = registered.get('settings.models.footer')
+  const QuotaDock = registered.get('conversation.composer.dock')
+  const card = runtime.mount(LoginCard, { t: key => key })
+  const dock = runtime.mount(QuotaDock, { t: key => key, app: ctx, sessionId: 's1' })
+  await flush()
+  calls[0].resolve({ ok: true, json: async () => ({ phase: 'signed-in', remainingPercent: 99, usedPercent: 1 }) })
+  await flush()
+  assert.equal(timers.pending.length, 1)
+  // Start a poll that is still in flight when the user acts.
+  await tick(timers)
+  const staleRead = calls.at(-1)
+  assert.equal(staleRead.method, 'GET')
+  const signIn = findButton(card.tree, text => text.includes('sign-in-again'))
+  assert.notEqual(signIn, undefined, `no re-sign-in action in ${flattenText(card.tree)}`)
+  signIn.props.onClick()
+  await flush()
+  assert.equal(calls.at(-1).method, 'POST')
+  assert.equal(staleRead.signal?.aborted, true, 'the in-flight read was not aborted')
+  assert.equal(timers.pending.length, 0, 'polling must pause while the login POST is in flight')
+  // A resolved stale read must not clear the pending action.
+  staleRead.resolve({ ok: true, json: async () => ({ phase: 'signed-out' }) })
+  await flush()
+  calls.at(-1).resolve({ ok: true, json: async () => ({ phase: 'waiting', userCode: 'TEST-A', verificationUri: 'http://x' }) })
+  await flush()
+  assert.match(flattenText(card.tree), /TEST-A/u)
+  assert.match(flattenText(dock.tree), /dock-waiting/u)
+  assert.equal(timers.pending.length, 1)
+  card.unmount()
+  dock.unmount()
+})
+
+test('P2-01 a pending poll cannot start while the login POST is in flight', async () => {
+  const timers = manualTimers()
+  const { calls, fetchImpl } = controlledFetch()
+  const { runtime, registered } = await loadModule({ timers, fetchImpl })
+  const LoginCard = registered.get('settings.models.footer')
+  const card = runtime.mount(LoginCard, { t: key => key })
+  await flush()
+  calls[0].resolve({ ok: true, json: async () => ({ phase: 'signed-in', remainingPercent: 99, usedPercent: 1 }) })
+  await flush()
+  assert.equal(timers.pending.length, 1)
+  const signIn = findButton(card.tree, text => text.includes('sign-in-again'))
+  assert.notEqual(signIn, undefined, `no re-sign-in action in ${flattenText(card.tree)}`)
+  signIn.props.onClick()
+  await flush()
+  assert.equal(calls.at(-1).method, 'POST')
+  assert.equal(timers.pending.length, 0, 'a pending poll survived the login POST')
+  // If a host ignored the pause and a read started anyway, it must not
+  // discard the accepted action result.
+  if (timers.pending.length > 0) {
+    timers.pending.shift().fn()
+    await flush()
+    calls.at(-1).resolve({ ok: true, json: async () => ({ phase: 'signed-out' }) })
+    await flush()
+  }
+  calls.at(-1).resolve({ ok: true, json: async () => ({ phase: 'waiting', userCode: 'TEST-A', verificationUri: 'http://x' }) })
+  await flush()
+  assert.match(flattenText(card.tree), /TEST-A/u)
+  card.unmount()
 })

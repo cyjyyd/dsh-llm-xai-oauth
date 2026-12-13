@@ -4,7 +4,7 @@ import assert from 'node:assert/strict'
 import { serializeRequest, reasoningEffort } from '../lib/serialize.js'
 import { mapFinishReason, mapUsage, translate } from '../lib/translate.js'
 import { normalizeTokens } from '../lib/oauth.js'
-import { AccountSession, CreditUnauthorized } from '../lib/account.js'
+import { AccountSession, CreditUnauthorized, verifyAccessOnlyGrant } from '../lib/account.js'
 import {
   Config,
   plainConfig,
@@ -25,6 +25,7 @@ import {
   rememberRejectedTokens,
   tokenFreshness,
   tokenWasRejected,
+  notifyModelsUpdated,
 } from '../lib/index.js'
 test('reasoningEffort maps max to xhigh and rejects unknown levels', () => {
   assert.equal(reasoningEffort('high'), 'high')
@@ -1391,3 +1392,99 @@ test('account status never exposes tokens and login is one in-flight grant', asy
   assert.equal(polls >= 0, true)
 })
 
+
+test('DSH 0.3 emit: a throwing models-updated listener is logged separately', () => {
+  const warns = []
+  assert.doesNotThrow(() => notifyModelsUpdated({
+    emit: () => {
+      throw new AggregateError([new Error('listener boom')], 'aggregate')
+    },
+    logger: { warn: value => warns.push(value) },
+  }))
+  assert.equal(warns.length, 2)
+  assert.match(String(warns[0]), /listener threw/u)
+  assert.equal(warns[1] instanceof AggregateError, true)
+  assert.match(String(warns[1].errors[0]?.message), /listener boom/u)
+  let seen
+  notifyModelsUpdated({
+    emit: (event, provider) => { seen = [event, provider] },
+    logger: { warn() {} },
+  })
+  assert.deepEqual(seen, ['llm/models-updated', 'xai'])
+})
+
+test('bootstrap accepts an access-only grant when the quota is unreadable', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'dsh-xai-access-only-'))
+  const authFile = join(home, 'auth.json')
+  await writeFile(authFile, JSON.stringify({
+    access_token: 'access-only',
+    refresh_token: null,
+    expires_at: Date.now() + 60 * 60_000,
+  }))
+  const { createServer } = await import('node:http')
+  const paths = []
+  const server = createServer((request, response) => {
+    paths.push(request.url)
+    response.writeHead(200, { 'content-type': 'application/json' })
+    response.end('{}')
+  })
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+  const base = `http://127.0.0.1:${server.address().port}`
+  try {
+    let applied = false
+    const result = await bootstrapXaiOAuth({
+      authBase: 'https://auth.x.ai',
+      tokenPath: '/oauth2/token',
+      deviceCodePath: '/oauth2/device/code',
+      clientId: 'test',
+      scope: 'openid',
+      authFile,
+      grokCliAuthFile: join(home, 'missing.json'),
+      configFile: join(home, 'config.json'),
+    }, undefined, {
+      home,
+      interactive: false,
+      upstreamBase: base,
+      login: async () => {
+        throw new Error('login should not run')
+      },
+      applyDefault: async () => {
+        applied = true
+        return 'file'
+      },
+    })
+    assert.equal(result.verified, true)
+    assert.equal(result.dsh, 'file')
+    assert.equal(applied, true)
+    assert.equal(paths.some(path => path !== undefined && path.startsWith('/billing')), true)
+  } finally {
+    await new Promise(resolve => server.close(resolve))
+  }
+})
+
+test('verifyAccessOnlyGrant separates authorization from quota availability', async () => {
+  let status = 200
+  const { createServer } = await import('node:http')
+  const server = createServer((_request, response) => {
+    response.writeHead(status, { 'content-type': 'application/json' })
+    response.end('{}')
+  })
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+  const base = `http://127.0.0.1:${server.address().port}`
+  try {
+    // 200 with an unrecognized quota: the credential is accepted.
+    await assert.doesNotReject(() => verifyAccessOnlyGrant(base, 'access-only', '1.0.98', 'cli'))
+    status = 401
+    await assert.rejects(
+      () => verifyAccessOnlyGrant(base, 'access-only', '1.0.98', 'cli'),
+      CreditUnauthorized,
+    )
+    status = 500
+    await assert.rejects(
+      () => verifyAccessOnlyGrant(base, 'access-only', '1.0.98', 'cli'),
+      /did not accept the saved access token/u,
+    )
+  } finally {
+    await new Promise(resolve => server.close(resolve))
+  }
+})

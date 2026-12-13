@@ -5,6 +5,8 @@ on:
   pull_request:
 jobs:
   test:
+    # devDependencies pin @deepseek-ai/dsh-*@0.3.0-rc.1 and cordis 4.2.0.
+    name: test (0.3.0-rc.1, ${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
