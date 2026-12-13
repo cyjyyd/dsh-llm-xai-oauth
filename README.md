@@ -41,11 +41,11 @@ Swap `headless` for `web` or `tui`. **Updates must use `@latest`.** A bare
 
 ## Setup in five minutes
 
-You need Node.js ≥ 22.19 and a DeepSeek Harness CLI (`npm i -g @deepseek-ai/dsh`).
-Supported on `0.2.1-rc.2` through `0.2.1-rc.5`, and on `0.2.2-rc.1`, `0.2.2-rc.3` and `0.2.2-rc.5`, plus newer releases of that line — the line the
-Windows and macOS desktop builds ship. dsh `0.2.0` and every `0.1.x` release have been dropped: their settings API and message shapes are gone upstream.
+You need Node.js ≥ 22.19 on the 0.2.x line; DSH `0.3.0` requires Node.js `^24.22.3 || >=26.13.1`. Install the DeepSeek Harness CLI (`npm i -g @deepseek-ai/dsh`).
+Supported on `0.2.1-rc.2` through `0.2.1-rc.5`, on `0.2.2-rc.1`, `0.2.2-rc.3` and `0.2.2-rc.5`, and on `0.3.0-rc.1` — the 0.2.2 line is what the
+Windows and macOS desktop builds shipped before 0.3.0. dsh `0.2.0` and every `0.1.x` release have been dropped: their settings API and message shapes are gone upstream.
 Prereleases of a supported line that were never verified are rejected. See the
-[compatibility audit](https://github.com/cyjyyd/dsh-llm-xai-oauth/blob/main/docs/compatibility-audit-0.2.2-rc.1.md) for the evidence.
+[compatibility audit](https://github.com/cyjyyd/dsh-llm-xai-oauth/blob/main/docs/compatibility-audit-0.2.2-rc.1.md) and the 0.5.0 release notes for the `0.3.0-rc.1` validation.
 
 ### 1. Add the plugin to a profile
 

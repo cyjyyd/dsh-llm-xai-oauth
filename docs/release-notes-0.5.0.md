@@ -1,15 +1,32 @@
 # Release notes — 0.5.0 (0.5 line)
 
 Status: release candidate prepared from the accepted P4 0.5.0 implementation
-(`3d7fbb076a331e7dd556f639205bb9e17a5b2a7d`, parent `2b63b4c9…`). Not published
-to npm and not tagged until the Owner signs off. This is a separate release from
-the 0.4 line and must not be mixed with it.
+(`3d7fbb076a331e7dd556f639205bb9e17a5b2a7d`, parent `2b63b4c9…`), updated with
+the DSH 0.3.0-rc.1 compatibility manifest. Not published to npm and not tagged
+until the Owner signs off. This is a separate release from the 0.4 line and
+must not be mixed with it.
 
 ## What this release is
 
 0.5.0 is the feature release of the 0.5 line. It expands the composer credit
 bar into an account-status surface and ships the same credential-integrity
 work as 0.4.4.
+
+## DSH 0.3.0-rc.1 compatibility
+
+- The manifest admits the verified `0.3.0-rc.1` host and the rest of the 0.3.0
+  line (`>=0.3.0-rc.1 <0.3.1-0`) alongside the previously verified 0.2.x
+  releases. `dshReleases` lists `0.3.0-rc.1` as compatible.
+- Validation: the full 175-test suite, `tsc` build and `tsc --noEmit` pass
+  against `@deepseek-ai/dsh-*@0.3.0-rc.1` and `@deepseek-ai/cordis@4.2.0`; the
+  shipped 0.3.0 compatibility gate admits this manifest and rejects `0.3.1-rc.1`.
+  The earlier 0.2.2-rc.5 CI runs remain the evidence for the 0.2.x line, whose
+  implementation bytes are unchanged.
+- Host Node floor: DSH `0.3.0` requires Node.js `^24.22.3 || >=26.13.1`; 0.2.x
+  hosts keep the plugin's `>=22.19` floor. The CI matrix now runs Node 26.13.1.
+- The 0.3.0 Web UI smoke is recorded in the release handoff; the client bundle
+  uses unchanged React 18/19-compatible hooks and the slot names still shipped
+  by 0.3.0.
 
 ## UI and account status
 
@@ -67,12 +84,15 @@ deferred to a separately approved change.
 
 ## Compatibility
 
-- `dsh` range: `>=0.2.1-rc.2 <0.2.2-0 || >=0.2.2-rc.1 <0.2.3-0`.
+- `dsh` range: `>=0.2.1-rc.2 <0.2.2-0 || >=0.2.2-rc.1 <0.2.3-0 || >=0.3.0-rc.1 <0.3.1-0`.
 - Profiles: `tui`, `headless`, `web`.
-- Node: `>=22.19`.
-- A real `dsh 0.2.1-rc.5` runtime was **not run** for this candidate; the
-  manifest and compatibility-gate tests cover both `0.2.1-rc.5` and
-  `0.2.2-rc.5`, and the installed real gate runs on `0.2.2-rc.5`.
+- Node: `>=22.19` on 0.2.x hosts; `^24.22.3 || >=26.13.1` on DSH 0.3.0 hosts.
+- A real `dsh 0.2.1-rc.5` runtime was **not run**; the manifest and
+  compatibility-gate tests cover it, and the 0.2.2-rc.5 history remains the
+  installed-gate evidence for that line. `0.3.0-rc.1` is the installed host for
+  this candidate: the gate admits it and the full suite passes against its
+  libraries. Native Desktop, real xAI and the 0.3.0 Web UI smoke remain
+  separately recorded NOT_RUN items unless the release handoff says otherwise.
 
 ## Upgrade notes
 
@@ -86,7 +106,10 @@ deferred to a separately approved change.
 ## Verification for this release candidate
 
 - `npm ci`, `tsc` build/typecheck, and the full `node --test` suite (175 tests)
-  pass locally and in the Windows + Linux CI matrix.
+  pass locally and in the Windows + Linux CI matrix (Node 26.13.1), against
+  `@deepseek-ai/dsh-*@0.3.0-rc.1`. Test files run with `--test-concurrency=1`
+  because the known R5-01 lock-race test is sensitive to CPU contention; no test
+  is skipped or changed.
 - P4 RED/GREEN on the isolated official Web bench: frozen dock times out,
   candidate converges in 582 ms after return with 0 extra account GETs.
 - `npm pack` / `npm publish --dry-run` content and integrity are recorded in the
