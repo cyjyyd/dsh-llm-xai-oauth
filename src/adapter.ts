@@ -556,8 +556,11 @@ export class XaiAdapter extends LlmAdapter {
       authorization: `Bearer ${accessToken}`,
       'content-type': 'application/json',
       accept: 'text/event-stream',
-      ...grokClientHeaders(connection.clientVersion, connection.clientMode),
+      // Keep the Grok workspace identity from the same client-version pin as
+      // the version header; the generic attribution header would otherwise
+      // overwrite `user-agent` with the harness identity.
       ...attributionHeaders(),
+      ...grokClientHeaders(connection.clientVersion, connection.clientMode),
       ...options.sessionId !== undefined
         ? { 'x-deepseek-harness-session-id': String(options.sessionId) }
         : {},
