@@ -876,7 +876,7 @@ test('the guide server answers only under its own path token', async () => {
   }
 })
 
-test('manifest declares the verified 0.2.x and 0.3.0-rc.1 hosts', async () => {
+test('manifest declares the verified 0.2.x, 0.3.0-rc.1 and 0.3.0-rc.3 hosts', async () => {
   const { readFile } = await import('node:fs/promises')
   const { dirname, join } = await import('node:path')
   const { fileURLToPath } = await import('node:url')
@@ -889,7 +889,7 @@ test('manifest declares the verified 0.2.x and 0.3.0-rc.1 hosts', async () => {
   assert.equal(manifest.engines?.node, '>=22.19')
 
   // Only verified releases are named, and everything below 0.2.1-rc is gone.
-  assert.deepEqual(Object.keys(releases).sort(), ['0.2.1-rc.2', '0.2.1-rc.5', '0.2.2-rc.1', '0.2.2-rc.3', '0.2.2-rc.5', '0.3.0-rc.1'])
+  assert.deepEqual(Object.keys(releases).sort(), ['0.2.1-rc.2', '0.2.1-rc.5', '0.2.2-rc.1', '0.2.2-rc.3', '0.2.2-rc.5', '0.3.0-rc.1', '0.3.0-rc.3'])
   for (const dropped of [
     '0.1.2-rc.1', '0.1.5-rc.1', '0.1.5-rc.2', '0.1.5-rc.3',
     '0.1.7-rc.1', '0.1.7-rc.2', '0.2.0-rc.1', '0.2.0-rc.2',
@@ -915,8 +915,10 @@ test('manifest declares the verified 0.2.x and 0.3.0-rc.1 hosts', async () => {
   assert.equal(inRange('0.2.2-rc.4'), true)
   assert.equal(inRange('0.2.2-rc.5'), true)
   assert.equal(inRange('0.2.2'), true)
-  // Supported: the verified 0.3.0-rc.1 host and the rest of the 0.3.0 line.
+  // Supported: the verified 0.3.0-rc.1 and 0.3.0-rc.3 hosts and the rest of
+  // the 0.3.0 line.
   assert.equal(inRange('0.3.0-rc.1'), true)
+  assert.equal(inRange('0.3.0-rc.3'), true)
   assert.equal(inRange('0.3.0'), true)
   // Rejected: anything below the supported rc line, plus unverified prereleases.
   assert.equal(inRange('0.2.1-rc.1'), false)
@@ -968,7 +970,7 @@ test('the real dsh compatibility gate admits this manifest', async (t) => {
   const root = join(dirname(fileURLToPath(import.meta.url)), '..')
   const manifest = JSON.parse(await readFile(join(root, 'package.json'), 'utf8'))
   const evaluatePluginCompatibility = gate
-  for (const version of ['0.2.1-rc.2', '0.2.1-rc.3', '0.2.1-rc.4', '0.2.1-rc.5', '0.2.2-rc.1', '0.2.2-rc.3', '0.2.2-rc.5', '0.3.0-rc.1']) {
+  for (const version of ['0.2.1-rc.2', '0.2.1-rc.3', '0.2.1-rc.4', '0.2.1-rc.5', '0.2.2-rc.1', '0.2.2-rc.3', '0.2.2-rc.5', '0.3.0-rc.1', '0.3.0-rc.3']) {
     assert.equal(evaluatePluginCompatibility(manifest, {}, version), undefined, `dsh ${version} must be admitted`)
   }
   for (const version of ['0.1.5-rc.3', '0.1.7-rc.2', '0.2.0-rc.2', '0.2.1-rc.1', '0.2.1-alpha.5', '0.3.1-rc.1']) {
