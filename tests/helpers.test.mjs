@@ -112,7 +112,9 @@ test('resolveAdapterOptions advertises a Grok CLI version the chat proxy accepts
     'user-agent': 'xai-grok-workspace/1.0.98',
   })
   assert.equal(options.models[0]?.id, 'grok-4.7')
-  assert.equal(options.models[0]?.contextWindow, 500_000)
+  assert.equal(options.models[0]?.contextWindow, 256_000)
+  assert.equal(options.models[0]?.standardContextWindow, 256_000)
+  assert.equal(options.models[0]?.longContextWindow, 500_000)
   assert.equal(options.defaults.reasoningEffort, 'high')
 })
 
@@ -695,12 +697,12 @@ function adapterWith(options, liveCatalog) {
   })
 }
 
-test('resolveModel reports grok-4.7 with its own 500K window, not a generic default', async () => {
+test('resolveModel reports grok-4.7 conservative standard window, not an unverified 500K default', async () => {
   const adapter = adapterWith({})
   const resolved = await adapter.resolveModel('xai', 'grok-4.7')
   // A route that omits `context` leaves the harness on its own generic window,
   // which is the 256K fallback this catalog entry exists to prevent.
-  assert.equal(resolved.context?.contextWindow, 500_000)
+  assert.equal(resolved.context?.contextWindow, 256_000)
   assert.equal(resolved.defaultMaxTokens, 64_000)
   assert.equal(resolved.name, 'Grok 4.7')
   assert.deepEqual(resolved.inputModalities, ['text', 'image'])
@@ -721,10 +723,10 @@ test('listModels advertises grok-4.7 first so pickers land on the new default', 
 test('resolveModel still names a window for a model no catalog knows', async () => {
   const adapter = adapterWith({})
   const resolved = await adapter.resolveModel('xai', 'grok-9.9-unlisted')
-  assert.equal(resolved.context?.contextWindow, 500_000)
+  assert.equal(resolved.context?.contextWindow, 256_000)
 })
 
-test('resolveModel keeps 500K when xAI lists grok-4.7 without a window', async () => {
+test('resolveModel keeps the conservative standard window when xAI lists grok-4.7 without a window', async () => {
   // The subscription endpoint's /models payload names the model but discloses
   // no context_window. Without the catalog entry surviving that merge the route
   // reports nothing and the client falls back to its own 256K default.
@@ -732,7 +734,9 @@ test('resolveModel keeps 500K when xAI lists grok-4.7 without a window', async (
     [{
       id: 'grok-4.7',
       name: 'Grok 4.7',
-      contextWindow: 500_000,
+      contextWindow: 256_000,
+      standardContextWindow: 256_000,
+      longContextWindow: 500_000,
       maxTokens: 64_000,
       inputModalities: ['text', 'image'],
       reasoningEfforts: ['off', 'low', 'medium', 'high', 'xhigh'],
@@ -740,19 +744,27 @@ test('resolveModel keeps 500K when xAI lists grok-4.7 without a window', async (
     [{ id: 'grok-4.7', name: 'grok-4.7', inputModalities: ['text', 'image'] }],
   ))
   const resolved = await adapter.resolveModel('xai', 'grok-4.7')
-  assert.equal(resolved.context?.contextWindow, 500_000)
-  assert.equal(resolved.context?.contextWindow === 256_000, false)
+  assert.equal(resolved.context?.contextWindow, 256_000)
+  assert.equal(resolved.context?.contextWindow === 500_000, false)
   assert.equal(resolved.defaultMaxTokens, 64_000)
 })
 
-test('a live listing without context_window keeps the declared grok-4.7 window', () => {
+test('a live listing without context_window keeps the conservative standard window and long opt-in metadata', () => {
   // xAI's /models listing does not disclose context_window, so the catalog
   // entry has to survive the merge or the route loses its window again.
   const merged = mergeXaiCatalog(
-    [{ id: 'grok-4.7', contextWindow: 500_000, maxTokens: 64_000 }],
+    [{
+      id: 'grok-4.7',
+      contextWindow: 256_000,
+      standardContextWindow: 256_000,
+      longContextWindow: 500_000,
+      maxTokens: 64_000,
+    }],
     [{ id: 'grok-4.7', name: 'grok-4.7' }],
   )
-  assert.equal(merged[0]?.contextWindow, 500_000)
+  assert.equal(merged[0]?.contextWindow, 256_000)
+  assert.equal(merged[0]?.standardContextWindow, 256_000)
+  assert.equal(merged[0]?.longContextWindow, 500_000)
   assert.equal(merged[0]?.maxTokens, 64_000)
 })
 
@@ -764,13 +776,16 @@ test('a larger live window can raise the declared window', () => {
   assert.equal(merged[0]?.contextWindow, 1_000_000)
 })
 
-test('an unconfigured volatile model field keeps the declared long context', () => {
+test('an unconfigured volatile model field keeps conservative standard and long opt-in metadata', () => {
   // schemastery exposes an absent volatile array as {}, not undefined. The
-  // route still has to declare Grok 4.7 at 500K or the live 256K tier wins.
+  // route must declare the conservative standard window so a missing listing
+  // cannot pose the unverified 500K long estimate as a verified standard.
   const options = resolveAdapterOptions(plainConfig(new Config({})))
   const grok = options.models.find(model => model.id === 'grok-4.7')
-  assert.equal(grok?.contextWindow, 500_000)
-  assert.equal(options.defaultContextWindow, 500_000)
+  assert.equal(grok?.contextWindow, 256_000)
+  assert.equal(grok?.standardContextWindow, 256_000)
+  assert.equal(grok?.longContextWindow, 500_000)
+  assert.equal(options.defaultContextWindow, 256_000)
 })
 
 test('the subscription standard window is not silently upgraded to a larger fallback', () => {

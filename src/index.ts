@@ -140,8 +140,11 @@ const DEFAULT_MODELS: XaiCatalogModel[] = [
   {
     id: 'grok-4.7',
     name: 'Grok 4.7',
-    // Declared so the route never falls back to the harness default window.
-    contextWindow: 500_000,
+    // Conservative known standard fallback; the 500K long window is only an
+    // explicit opt-in estimate, not a measured subscription capability.
+    contextWindow: DEFAULT_CONTEXT_WINDOW,
+    standardContextWindow: DEFAULT_CONTEXT_WINDOW,
+    longContextWindow: 500_000,
     maxTokens: 64_000,
     inputModalities: ['text', 'image'],
     reasoningEfforts: ['off', 'low', 'medium', 'high', 'xhigh'],
@@ -150,7 +153,9 @@ const DEFAULT_MODELS: XaiCatalogModel[] = [
   {
     id: 'grok-4.6',
     name: 'Grok 4.6',
-    contextWindow: 500_000,
+    contextWindow: DEFAULT_CONTEXT_WINDOW,
+    standardContextWindow: DEFAULT_CONTEXT_WINDOW,
+    longContextWindow: 500_000,
     maxTokens: 64_000,
     inputModalities: ['text', 'image'],
     reasoningEfforts: ['off', 'low', 'medium', 'high', 'xhigh'],
@@ -158,7 +163,9 @@ const DEFAULT_MODELS: XaiCatalogModel[] = [
   {
     id: 'grok-4.5',
     name: 'Grok 4.5',
-    contextWindow: 500_000,
+    contextWindow: DEFAULT_CONTEXT_WINDOW,
+    standardContextWindow: DEFAULT_CONTEXT_WINDOW,
+    longContextWindow: 500_000,
     maxTokens: 64_000,
     inputModalities: ['text', 'image'],
     reasoningEfforts: ['off', 'low', 'medium', 'high'],
@@ -166,7 +173,9 @@ const DEFAULT_MODELS: XaiCatalogModel[] = [
   {
     id: 'grok-4.3',
     name: 'Grok 4.3',
-    contextWindow: 1_000_000,
+    contextWindow: DEFAULT_CONTEXT_WINDOW,
+    standardContextWindow: DEFAULT_CONTEXT_WINDOW,
+    longContextWindow: 1_000_000,
     maxTokens: 30_000,
     inputModalities: ['text', 'image'],
     reasoningEfforts: ['off', 'low', 'medium', 'high'],

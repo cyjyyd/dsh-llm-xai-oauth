@@ -45,7 +45,7 @@ protocol-level behavior.
 | Tool identity/result | assistant `tool_calls[].id` + role `tool` with `tool_call_id` | raw `function_call` (`call_id`, `id`, arguments) + `function_call_output` keyed by `call_id` |
 | Reasoning replay | `reasoning_content` text; no encrypted state | raw reasoning items with `encrypted_content` in canonical order, including empty-summary `before`/`after` items; output-only `status` stripped; unsupported items rejected explicitly |
 | Finish | `stop`/`tool-calls`/`max-tokens`/error mapping from `finish_reason`; unknown finish throws without completing a tool call | terminal response status/output authoritative; unknown status throws `MALFORMED_RESPONSE`, `tool-calls` only from reconciled canonical items, `max-tokens` for incomplete, empty completed response errors, `response.failed` throws |
-| Usage ownership | cached/reasoning mapped from Chat usage; valid successful `stop`/`tool-calls` usage only, scoped by session/account-digest/model/backend/tier with bounded TTL/clear | cached/reasoning mapped from `response.completed` usage; same scoped/success-only semantics; anomalous usage rejects `MALFORMED_RESPONSE` |
+| Usage ownership | cached/reasoning mapped from Chat usage; valid successful `stop`/`tool-calls` usage only, scoped by session/account-digest/model/backend/window/tier frozen per actual attempt with bounded TTL/clear | cached/reasoning mapped from `response.completed` usage; same frozen-scope/success-only semantics; anomalous usage rejects `MALFORMED_RESPONSE` |
 | Tool pairing | assistant `tool_calls[].id` + role `tool` with `tool_call_id`; orphan/wrong/duplicate/missing result rejected | raw `function_call` (`call_id`, `id`, arguments) + `function_call_output` keyed by `call_id`; one-to-one pairing enforced and replay metadata cannot inject tool calls |
 | Partial-output error | malformed chunk after text throws `MALFORMED_RESPONSE`; one request, no refresh/replay | `response.failed` after text throws `SERVER`; one request, no token refresh, no automatic replay |
 | Abort | caller abort surfaces `ABORTED` after buffered chunks; no retry | same `ABORTED` semantics after buffered chunks; no retry |
@@ -66,18 +66,22 @@ Measured details from the fixture runs:
 - Response SSE translation keeps hidden encrypted reasoning with an empty
   summary ahead of the tool call, preserves the same `call_id`, materializes
   terminal-only output and messages in mixed streams, reconciles duplicate/
-  out-of-order/missing-delta events to canonical terminal items, keeps calls
-  distinct by `output_index` even when `call_id` repeats, rejects invalid
+  out-of-order/missing-delta events to canonical terminal items, keeps normal
+  parallel calls with unique `call_id` values, fails closed with
+  `MALFORMED_RESPONSE` when distinct canonical items reuse one `call_id`
+  (before any executable tool or `tool-calls` finish), rejects invalid
   `call_id` / unknown items / image content, maps incomplete output to max
   tokens, and prunes dropped tool-call replay metadata through the Host
   `BlockAssembler`.
 - O4 local budget checks cover anonymous-session non-sharing, session/account
-  fingerprint/model/backend/tier scoping, TTL/clear/256-entry bounds, late
-  concurrent samples, compaction/session-title exclusion, conservative live
-  standard window vs explicit long tier, first-request/tool-output/image
-  budgeting, post-compaction pairing/history order, and the absence of
-  invented cache fields, native compact calls or token/price meters. The
-  image tile estimate is a local heuristic, not provider billing.
+  fingerprint/model/backend/window/tier scoping frozen per attempt (including
+  a mid-stream catalog switch and same-window different tier), pre-output
+  401/403 retry re-snapshot with one refresh, TTL/clear/256-entry bounds, late
+  concurrent samples, compaction/session-title exclusion, conservative 256K
+  standard fallback vs explicit configured windows/long opt-in, first-request/
+  tool-output/image budgeting, post-compaction pairing/history order, and the
+  absence of invented cache fields, native compact calls or token/price
+  meters. The image tile estimate is a local heuristic, not provider billing.
 - rc.4's agent loop does append developer tool-addition/tool-removal messages
   when the session tool set changes. The rc.4 `projectToolUpdates()` strips
   those developer messages and flattens `deferLoading` when the resolved route

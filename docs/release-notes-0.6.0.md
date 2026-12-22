@@ -48,7 +48,12 @@ release line.
   blocks by `output_index`, then item id, then only unambiguous `call_id`;
   terminal canonical output reconciles terminal-only items, missing/duplicate
   and out-of-order events, and rejects invalid `call_id`, unknown output items
-  and unsupported image content. Ordered opaque reasoning/encrypted items
+  and unsupported image content. Internal `output_index`/item identity still
+  reconciles independently and normal unique parallel calls keep working, but
+  distinct canonical tool items that reuse one `call_id` fail closed with
+  `MALFORMED_RESPONSE` before any executable tool call or successful
+  `tool-calls` finish is emitted (and without refresh/replay); duplicate events
+  for the same item/index remain idempotent. Ordered opaque reasoning/encrypted items
   (including empty summary and trailing items) replay in order without
   fabrication; tool results pair one-to-one with their original call id;
   replay metadata cannot inject tool calls. Auth refresh/replay is gated on
@@ -58,12 +63,21 @@ release line.
   calls (local synthetic mock only).
 - **O4 offline budget/cache/compaction fixes.** Anonymous requests no longer
   share a prompt sample; samples are scoped by session, opaque account token
-  fingerprint, model, backend and context tier with a 30-minute TTL, 256-entry
-  cap and explicit clear, and a late older turn cannot overwrite a newer one.
-  `mergeXaiCatalog` keeps a live listing's standard 256K window instead of
-  silently taking a 500K fallback; an explicit per-model `contextTier: "long"`
-  plus `longContextWindow` opt-in preserves the long tier while recording
-  `standardContextWindow`. First requests use the local estimate (including a
+  fingerprint, model, backend, context window and explicit context tier with a
+  30-minute TTL, 256-entry cap and explicit clear, and a late older turn cannot
+  overwrite a newer one. The lookup/write scope is frozen when the actual
+  request attempt is issued, so a catalog switch during streaming cannot move
+  the old request's sample into the new backend/window/tier key; a pre-output
+  401/403 refresh captures a fresh token and current scope for the one retry.
+  `mergeXaiCatalog` keeps a live listing's window as the authoritative standard
+  instead of silently taking a larger fallback; an explicit per-model
+  `contextTier: "long"` plus `longContextWindow` opt-in preserves the long tier
+  while recording `standardContextWindow`. Explicitly configured windows are
+  preserved; when no listing/config declares one (including unknown/unlisted
+  old models), the fallback is the conservative known standard upper bound of
+  256K (also the harness generic default), not an unverified 500K claim. The
+  built-in 500K/1M values are documented/estimated long opt-in windows only and
+  are not live-verified. First requests use the local estimate (including a
   conservative image-tile heuristic) for early overflow and compaction clamp;
   compaction keeps tool pairing/history order. No native compact endpoint,
   cache header or fabricated usage/meter field was added.

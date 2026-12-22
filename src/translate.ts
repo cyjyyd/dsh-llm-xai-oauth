@@ -509,6 +509,7 @@ export async function* translateResponses(payloads: AsyncIterable<string>): Asyn
         callId?: string
       }
       const canonical: CanonicalItem[] = []
+      const canonicalCallIds = new Set<string>()
       for (let outputIndex = 0; outputIndex < rawOutput.length; outputIndex += 1) {
         const item = recordItem(rawOutput[outputIndex])
         if (item === undefined) {
@@ -537,6 +538,12 @@ export async function* translateResponses(payloads: AsyncIterable<string>): Asyn
           continue
         }
         const call = validFunctionCall(item)
+        if (canonicalCallIds.has(call.callId)) {
+          conflict(
+            `xAI Responses returned multiple function_call items with duplicate call_id "${call.callId}"`,
+          )
+        }
+        canonicalCallIds.add(call.callId)
         canonical.push({
           item,
           outputIndex,
@@ -671,11 +678,16 @@ export async function* translateResponses(payloads: AsyncIterable<string>): Asyn
         pendingHidden = []
       }
 
+      const blockCallIds = new Set<string>()
       for (const block of blocks) {
         if (block.kind !== 'tool-call') continue
         if (typeof block.callId !== 'string' || block.callId.trim().length === 0) {
           conflict('xAI Responses function_call block has no valid call_id')
         }
+        if (blockCallIds.has(block.callId)) {
+          conflict(`xAI Responses returned multiple function_call blocks with duplicate call_id "${block.callId}"`)
+        }
+        blockCallIds.add(block.callId)
       }
 
       const visible = blocks.some(block =>

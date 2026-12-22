@@ -154,8 +154,16 @@ test('O2 Responses reconciles a streamed call and a terminal-only call without t
   }
 })
 
-test('O2 Responses keeps distinct output_index calls even when call_id is reused and args interleave', async () => {
-  const chunks = await collect(translateResponses(payloads([
+test('O2 Responses rejects distinct canonical function_call items that reuse one call_id before completing tools', async () => {
+  // One assistant turn's tool calls must have a unique call_id each:
+  // serialize.ts assertToolPairing rejects duplicate call ids on replay and
+  // the Host could execute both side-effecting tools before a later replay
+  // failure. Distinct canonical items (different output_index/item_id) that
+  // reuse one call_id are MALFORMED_RESPONSE, never completed tool-calls.
+  const chunks = []
+  let failure
+  try {
+    for await (const chunk of translateResponses(payloads([
     {
       type: 'response.output_item.added',
       output_index: 0,
@@ -169,7 +177,7 @@ test('O2 Responses keeps distinct output_index calls even when call_id is reused
     {
       type: 'response.output_item.added',
       output_index: 2,
-      item: { type: 'function_call', id: 'fc_same_2', call_id: 'call_same', name: 'read', arguments: '' },
+      item: { type: 'function_call', id: 'fc_same_2', call_id: 'call_same', name: 'write', arguments: '' },
     },
     { type: 'response.function_call_arguments.delta', output_index: 2, delta: '{"file_path":' },
     { type: 'response.function_call_arguments.delta', output_index: 0, delta: '{"file_path":"READ' },
@@ -195,28 +203,95 @@ test('O2 Responses keeps distinct output_index calls even when call_id is reused
         type: 'function_call',
         id: 'fc_same_2',
         call_id: 'call_same',
-        name: 'read',
+        name: 'write',
         arguments: '{"file_path":"package.json"}',
+      },
+    ]),
+    ]))) {
+      chunks.push(chunk)
+    }
+  } catch (error) {
+    failure = error
+  }
+  assert.equal(failure?.code, 'MALFORMED_RESPONSE')
+  assert.match(String(failure?.message), /call_id|tool call id/iu)
+  assert.equal(chunks.some(chunk => chunk.type === 'finish'), false)
+  assert.equal(
+    chunks.some(chunk => chunk.type === 'block-end' && chunk.block.type === 'tool-call'),
+    false,
+    'no complete executable tool call may be emitted before the duplicate call_id rejection',
+  )
+})
+
+test('O2 Responses accepts normal parallel calls with unique call_id and interleaved arguments', async () => {
+  const chunks = await collect(translateResponses(payloads([
+    {
+      type: 'response.output_item.added',
+      output_index: 0,
+      item: { type: 'function_call', id: 'fc_parallel_0', call_id: 'call_parallel_a', name: 'read', arguments: '' },
+    },
+    {
+      type: 'response.output_item.added',
+      output_index: 1,
+      item: { type: 'function_call', id: 'fc_parallel_1', call_id: 'call_parallel_b', name: 'search', arguments: '' },
+    },
+    { type: 'response.function_call_arguments.delta', output_index: 1, delta: '{"query":"blue-lantern"}' },
+    { type: 'response.function_call_arguments.delta', output_index: 0, delta: '{"file_path":"README.md"}' },
+    { type: 'response.function_call_arguments.delta', output_index: 1, delta: '' },
+    completed([
+      {
+        type: 'function_call',
+        id: 'fc_parallel_0',
+        call_id: 'call_parallel_a',
+        name: 'read',
+        arguments: '{"file_path":"README.md"}',
+      },
+      {
+        type: 'function_call',
+        id: 'fc_parallel_1',
+        call_id: 'call_parallel_b',
+        name: 'search',
+        arguments: '{"query":"blue-lantern"}',
       },
     ]),
   ])))
   const blocks = blockEnds(chunks)
-  assert.equal(blocks.length, 3)
-  assert.deepEqual(blocks.map(block => block.arguments).sort(), [
-    '{"file_path":"README.md"}',
-    '{"file_path":"notes.txt"}',
-    '{"file_path":"package.json"}',
-  ].sort())
-  assert.equal(blocks.filter(block => block.id === 'call_same').length, 2)
-  assert.equal(blocks.filter(block => block.id === 'call_mid').length, 1)
-  const metas = chunks.at(-1)?.replayState?.blocks ?? []
-  assert.equal(metas.length, 3)
-  for (const block of blocks) {
-    const meta = metas.find(entry => entry.kind === 'tool-call'
-      && entry.item?.call_id === block.id
-      && entry.item?.arguments === block.arguments)
-    assert.notEqual(meta, undefined)
+  assert.deepEqual(blocks, [
+    { type: 'tool-call', id: 'call_parallel_a', name: 'read', arguments: '{"file_path":"README.md"}' },
+    { type: 'tool-call', id: 'call_parallel_b', name: 'search', arguments: '{"query":"blue-lantern"}' },
+  ])
+  assert.deepEqual(chunks.at(-1)?.reason, { kind: 'tool-calls' })
+  assert.equal(chunks.at(-1)?.replayState?.blocks?.length, 2)
+})
+
+test('O2 Responses treats duplicate events for the same output_index/item as idempotent', async () => {
+  const item = {
+    type: 'function_call',
+    id: 'fc_same_item',
+    call_id: 'call_same_item',
+    name: 'read',
+    arguments: '{"file_path":"README.md"}',
   }
+  const added = { type: 'response.output_item.added', output_index: 0, item: { ...item, arguments: '' } }
+  const done = { type: 'response.output_item.done', output_index: 0, item: { ...item, status: 'completed' } }
+  const chunks = await collect(translateResponses(payloads([
+    added,
+    added,
+    { type: 'response.function_call_arguments.delta', output_index: 0, item_id: 'fc_same_item', delta: item.arguments },
+    { type: 'response.function_call_arguments.delta', output_index: 0, item_id: 'fc_same_item', delta: item.arguments },
+    done,
+    done,
+    completed([{ ...item, status: 'completed' }]),
+  ])))
+  const blocks = blockEnds(chunks)
+  assert.deepEqual(blocks, [{
+    type: 'tool-call',
+    id: 'call_same_item',
+    name: 'read',
+    arguments: item.arguments,
+  }])
+  assert.deepEqual(chunks.at(-1)?.reason, { kind: 'tool-calls' })
+  assert.equal(chunks.at(-1)?.replayState?.blocks?.length, 1)
 })
 
 test('O2 Responses materializes a terminal-only message in a mixed stream and keeps missing deltas reconcilable', async () => {
@@ -656,6 +731,79 @@ test('O2 pre-output 403 still gets one refresh and retry without duplicating out
     assert.equal(refreshes, 1)
     assert.deepEqual(auth, ['Bearer stale-token', 'Bearer fresh-token'])
     assert.equal(chunks.filter(chunk => chunk.type === 'text-delta').map(chunk => chunk.text).join(''), 'OK')
+  } finally {
+    await closeServer(server)
+  }
+})
+
+test('O2 duplicate call_id across canonical tools fails closed without refresh, replay or a sample', { timeout: 20_000 }, async () => {
+  let requests = 0
+  let refreshes = 0
+  const { server, base } = await listen((_request, _raw, response) => {
+    requests += 1
+    sse(response, [
+      {
+        type: 'response.output_item.added',
+        output_index: 0,
+        item: { type: 'function_call', id: 'fc_dup_0', call_id: 'call_dup', name: 'read', arguments: '' },
+      },
+      {
+        type: 'response.output_item.added',
+        output_index: 1,
+        item: { type: 'function_call', id: 'fc_dup_1', call_id: 'call_dup', name: 'write', arguments: '' },
+      },
+      { type: 'response.function_call_arguments.delta', output_index: 0, delta: '{"file_path":"README.md"}' },
+      { type: 'response.function_call_arguments.delta', output_index: 1, delta: '{"file_path":"notes.txt"}' },
+      completed([
+        {
+          type: 'function_call',
+          id: 'fc_dup_0',
+          call_id: 'call_dup',
+          name: 'read',
+          arguments: '{"file_path":"README.md"}',
+        },
+        {
+          type: 'function_call',
+          id: 'fc_dup_1',
+          call_id: 'call_dup',
+          name: 'write',
+          arguments: '{"file_path":"notes.txt"}',
+        },
+      ]),
+    ])
+  })
+  try {
+    const adapter = new XaiAdapter({
+      options: () => resolveAdapterOptions({
+        baseURL: `${base}/v1`,
+        streamIdleTimeoutMs: 2_000,
+        models: [{ id: 'grok-4.7', contextWindow: 500_000, maxTokens: 64_000, apiBackend: 'responses' }],
+      }),
+      resolveAccessToken: async () => 'synthetic-token',
+      refreshAccessToken: async () => {
+        refreshes += 1
+        return 'unexpected-refresh'
+      },
+    })
+    const chunks = []
+    let failure
+    try {
+      for await (const chunk of adapter.stream({
+        provider: 'xai',
+        model: 'grok-4.7',
+        sessionId: 'o2-duplicate-call-id',
+        maxTokens: 64_000,
+        messages: [{ role: 'user', content: [{ type: 'text', text: 'read and write' }] }],
+      })) chunks.push(chunk)
+    } catch (error) {
+      failure = error
+    }
+    assert.equal(failure?.code, 'MALFORMED_RESPONSE')
+    assert.equal(requests, 1, 'a malformed duplicate call_id must not be replayed or retried')
+    assert.equal(refreshes, 0)
+    assert.equal(chunks.some(chunk => chunk.type === 'finish'), false)
+    assert.equal(chunks.some(chunk => chunk.type === 'block-end' && chunk.block.type === 'tool-call'), false)
+    assert.equal(adapter.promptSamples.size, 0, 'a rejected stream must not create a prompt sample')
   } finally {
     await closeServer(server)
   }

@@ -7,6 +7,7 @@ import './isolate.mjs'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createServer } from 'node:http'
+import { createHash } from 'node:crypto'
 import { BlockAssembler } from '@deepseek-ai/dsh-llm'
 import { XaiAdapter, catalogModelFromListing, mergeXaiCatalog } from '../lib/adapter.js'
 import { Config, plainConfig, resolveAdapterOptions } from '../lib/index.js'
@@ -216,6 +217,284 @@ test('O4 a stored prompt sample is scoped by session, account, model, backend an
     const beforeSession = requests
     await collect(adapter.stream({ ...baseOptions, model, sessionId: 'new-session' }))
     assert.equal(requests, beforeSession + 1)
+  } finally {
+    await closeServer(server)
+  }
+})
+
+test('O4 a mid-stream catalog switch cannot record the old request sample under the new scope', { timeout: 20_000 }, async () => {
+  const oldCatalog = [{
+    id: 'grok-4.7',
+    contextWindow: 1_000_000,
+    standardContextWindow: 1_000_000,
+    longContextWindow: 1_000_000,
+    contextTier: 'standard',
+    maxTokens: 64_000,
+    apiBackend: 'chat_completions',
+  }]
+  const newCatalog = [{
+    id: 'grok-4.7',
+    contextWindow: 500_000,
+    standardContextWindow: 500_000,
+    longContextWindow: 500_000,
+    contextTier: 'long',
+    maxTokens: 64_000,
+    apiBackend: 'responses',
+  }]
+  let live = oldCatalog
+  let requests = 0
+  const paths = []
+  let sawFirstFrameResolve
+  const sawFirstFrame = new Promise(resolve => { sawFirstFrameResolve = resolve })
+  let releaseResponseResolve
+  const releaseResponse = new Promise(resolve => { releaseResponseResolve = resolve })
+  const { server, base } = await listen(async (request, _raw, response) => {
+    requests += 1
+    paths.push(request.url)
+    if (request.url === '/v1/chat/completions' && requests === 1) {
+      response.writeHead(200, { 'content-type': 'text/event-stream' })
+      response.write(`data: ${JSON.stringify(chatChunk({ content: 'first' }))}\n\n`)
+      sawFirstFrameResolve()
+      await releaseResponse
+      response.write(`data: ${JSON.stringify(chatChunk({}, 'stop', { prompt_tokens: 950_000, completion_tokens: 1 }))}\n\n`)
+      response.end('data: [DONE]\n\n')
+      return
+    }
+    if (request.url === '/v1/responses') {
+      responsesOk(response, 10, 1)
+      return
+    }
+    chatOk(response, 10, 1)
+  })
+  try {
+    const adapter = new XaiAdapter({
+      options: () => resolveAdapterOptions({
+        baseURL: `${base}/v1`,
+        streamIdleTimeoutMs: 2_000,
+        models: oldCatalog,
+      }),
+      resolveAccessToken: async () => 'synthetic-token',
+      liveCatalog: () => live,
+    })
+    const options = {
+      provider: 'xai',
+      model: 'grok-4.7',
+      sessionId: 'stream-switch-scope',
+      maxTokens: 64_000,
+      messages: SMALL_MESSAGES,
+    }
+    const consumer = collect(adapter.stream(options))
+    await sawFirstFrame
+    // Switch backend/window/tier while the response body is still streaming.
+    live = newCatalog
+    releaseResponseResolve()
+    const chunks = await consumer
+    assert.deepEqual(chunks.at(-1)?.reason, { kind: 'stop' })
+
+    const entries = [...adapter.promptSamples.entries()]
+    assert.equal(entries.length, 1)
+    const recorded = JSON.parse(entries[0][0])
+    assert.equal(recorded.includes('chat_completions'), true, 'sample belongs to the backend actually used')
+    assert.equal(recorded.includes(1_000_000), true, 'sample belongs to the window actually used')
+    assert.equal(recorded.includes('standard'), true, 'sample belongs to the tier actually used')
+    assert.equal(recorded.includes('responses'), false, 'old request must not pollute the new backend scope')
+    assert.equal(recorded.includes('long'), false, 'old request must not pollute the new tier scope')
+
+    // Restoring the actual route finds the sample and prevents the next fetch.
+    live = oldCatalog
+    const beforeOld = requests
+    await assert.rejects(
+      () => collect(adapter.stream(options)),
+      error => error?.code === 'CONTEXT_WINDOW_EXCEEDED',
+    )
+    assert.equal(requests, beforeOld)
+
+    // The new scope must not have inherited that old sample.
+    live = newCatalog
+    const beforeNew = requests
+    const afterSwitch = await collect(adapter.stream(options))
+    assert.equal(requests, beforeNew + 1)
+    assert.equal(paths.at(-1), '/v1/responses')
+    assert.deepEqual(afterSwitch.at(-1)?.reason, { kind: 'stop' })
+  } finally {
+    releaseResponseResolve()
+    await closeServer(server)
+  }
+})
+
+test('O4 the same contextWindow with a different contextTier keeps a separate sample scope', { timeout: 20_000 }, async () => {
+  const standardCatalog = [{
+    id: 'grok-4.7',
+    contextWindow: 500_000,
+    standardContextWindow: 500_000,
+    longContextWindow: 500_000,
+    contextTier: 'standard',
+    maxTokens: 64_000,
+    apiBackend: 'chat_completions',
+  }]
+  const longCatalog = [{
+    ...standardCatalog[0],
+    contextTier: 'long',
+  }]
+  let live = standardCatalog
+  let requests = 0
+  let sawFirstFrameResolve
+  const sawFirstFrame = new Promise(resolve => { sawFirstFrameResolve = resolve })
+  let releaseResponseResolve
+  const releaseResponse = new Promise(resolve => { releaseResponseResolve = resolve })
+  const { server, base } = await listen(async (_request, _raw, response) => {
+    requests += 1
+    if (requests === 1) {
+      response.writeHead(200, { 'content-type': 'text/event-stream' })
+      response.write(`data: ${JSON.stringify(chatChunk({ content: 'first' }))}\n\n`)
+      sawFirstFrameResolve()
+      await releaseResponse
+      response.write(`data: ${JSON.stringify(chatChunk({}, 'stop', { prompt_tokens: 499_000, completion_tokens: 1 }))}\n\n`)
+      response.end('data: [DONE]\n\n')
+      return
+    }
+    chatOk(response, 10, 1)
+  })
+  try {
+    const adapter = new XaiAdapter({
+      options: () => resolveAdapterOptions({
+        baseURL: `${base}/v1`,
+        streamIdleTimeoutMs: 2_000,
+        models: standardCatalog,
+      }),
+      resolveAccessToken: async () => 'synthetic-token',
+      liveCatalog: () => live,
+    })
+    const options = {
+      provider: 'xai',
+      model: 'grok-4.7',
+      sessionId: 'same-window-tier-scope',
+      maxTokens: 64_000,
+      messages: SMALL_MESSAGES,
+    }
+    const consumer = collect(adapter.stream(options))
+    await sawFirstFrame
+    // Same backend and same 500K window, only the explicit tier changes.
+    live = longCatalog
+    releaseResponseResolve()
+    const first = await consumer
+    assert.deepEqual(first.at(-1)?.reason, { kind: 'stop' })
+
+    const entries = [...adapter.promptSamples.entries()]
+    assert.equal(entries.length, 1)
+    const recorded = JSON.parse(entries[0][0])
+    assert.equal(recorded.includes('standard'), true)
+    assert.equal(recorded.includes('long'), false)
+
+    // A long-tier request must not reuse the standard-tier sample despite the same window.
+    const beforeLong = requests
+    const longChunks = await collect(adapter.stream(options))
+    assert.equal(requests, beforeLong + 1)
+    assert.deepEqual(longChunks.at(-1)?.reason, { kind: 'stop' })
+
+    // Switching back to standard must still find the original large sample.
+    live = standardCatalog
+    const beforeStandard = requests
+    await assert.rejects(
+      () => collect(adapter.stream(options)),
+      error => error?.code === 'CONTEXT_WINDOW_EXCEEDED',
+    )
+    assert.equal(requests, beforeStandard)
+  } finally {
+    releaseResponseResolve()
+    await closeServer(server)
+  }
+})
+
+test('O4 a pre-output 403 refresh re-reads the real token and scope for the new attempt', { timeout: 20_000 }, async () => {
+  const oldCatalog = [{
+    id: 'grok-4.7',
+    contextWindow: 1_000_000,
+    standardContextWindow: 1_000_000,
+    contextTier: 'standard',
+    maxTokens: 64_000,
+    apiBackend: 'chat_completions',
+  }]
+  const newCatalog = [{
+    id: 'grok-4.7',
+    contextWindow: 500_000,
+    standardContextWindow: 500_000,
+    longContextWindow: 500_000,
+    contextTier: 'long',
+    maxTokens: 64_000,
+    apiBackend: 'responses',
+  }]
+  let live = oldCatalog
+  let token = 'synthetic-token-A'
+  let requests = 0
+  let refreshes = 0
+  const paths = []
+  const auths = []
+  const { server, base } = await listen((request, _raw, response) => {
+    requests += 1
+    paths.push(request.url)
+    auths.push(request.headers.authorization)
+    if (requests === 1) {
+      response.writeHead(403, { 'content-type': 'application/json' })
+      response.end(JSON.stringify({ error: { message: 'synthetic forbidden token' } }))
+      return
+    }
+    if (request.url === '/v1/responses') {
+      responsesOk(response, 499_000, 1)
+      return
+    }
+    chatOk(response, 10, 1)
+  })
+  try {
+    const adapter = new XaiAdapter({
+      options: () => resolveAdapterOptions({
+        baseURL: `${base}/v1`,
+        streamIdleTimeoutMs: 2_000,
+        models: oldCatalog,
+      }),
+      resolveAccessToken: async () => token,
+      refreshAccessToken: async (_connection, rejected) => {
+        assert.equal(rejected, 'synthetic-token-A')
+        refreshes += 1
+        token = 'synthetic-token-B'
+        live = newCatalog
+        return token
+      },
+      liveCatalog: () => live,
+    })
+    const options = {
+      provider: 'xai',
+      model: 'grok-4.7',
+      sessionId: 'refresh-rescope',
+      maxTokens: 64_000,
+      messages: SMALL_MESSAGES,
+    }
+    const chunks = await collect(adapter.stream(options))
+    assert.deepEqual(chunks.at(-1)?.reason, { kind: 'stop' })
+    assert.equal(requests, 2)
+    assert.equal(refreshes, 1, 'a pre-output 403 gets exactly one refresh')
+    assert.deepEqual(paths, ['/v1/chat/completions', '/v1/responses'])
+    assert.deepEqual(auths, ['Bearer synthetic-token-A', 'Bearer synthetic-token-B'])
+
+    const entries = [...adapter.promptSamples.entries()]
+    assert.equal(entries.length, 1)
+    assert.equal(entries[0][0].includes('synthetic-token'), false)
+    const recorded = JSON.parse(entries[0][0])
+    const digestB = createHash('sha256').update('synthetic-token-B').digest('hex').slice(0, 32)
+    const digestA = createHash('sha256').update('synthetic-token-A').digest('hex').slice(0, 32)
+    assert.equal(recorded.includes(digestB), true, 'sample uses the new attempt token fingerprint')
+    assert.equal(recorded.includes(digestA), false)
+    assert.equal(recorded.includes('responses'), true)
+    assert.equal(recorded.includes(500_000), true)
+    assert.equal(recorded.includes('long'), true)
+
+    // The new scope's sample is real: the next identical attempt fails before fetch.
+    const before = requests
+    await assert.rejects(
+      () => collect(adapter.stream(options)),
+      error => error?.code === 'CONTEXT_WINDOW_EXCEEDED',
+    )
+    assert.equal(requests, before)
   } finally {
     await closeServer(server)
   }
@@ -433,20 +712,84 @@ test('O4 explicit long tier config is preserved and separated from the listing s
   assert.equal(standard[0]?.contextWindow, 256_000, 'merely knowing a long window is not an opt-in')
 })
 
-test('O4 conservative merge keeps old fallback behavior when the listing omits windows', () => {
-  const missing = mergeXaiCatalog(
-    [{ id: 'grok-4.7', contextWindow: 500_000, maxTokens: 64_000 }],
-    [{ id: 'grok-4.7', name: 'grok-4.7' }],
-  )
-  assert.equal(missing[0]?.contextWindow, 500_000)
-  assert.equal(missing[0]?.maxTokens, 64_000)
+test('O4 listing without context_window does not turn the unverified 500K long estimate into a verified standard', () => {
+  const defaults = resolveAdapterOptions(plainConfig(new Config({})))
+  const grok47 = defaults.models.find(model => model.id === 'grok-4.7')
+  assert.equal(grok47?.contextWindow, 256_000)
+  assert.equal(grok47?.standardContextWindow, 256_000)
+  assert.equal(grok47?.longContextWindow, 500_000)
+  assert.equal(grok47?.contextTier, undefined)
+  assert.equal(defaults.defaultContextWindow, 256_000)
+
+  const missing = mergeXaiCatalog(defaults.models, [{ id: 'grok-4.7', name: 'grok-4.7' }])
+  const merged = missing.find(model => model.id === 'grok-4.7')
+  assert.equal(merged?.contextWindow, 256_000)
+  assert.equal(merged?.standardContextWindow, 256_000)
+  assert.equal(merged?.longContextWindow, 500_000)
+  assert.equal(merged?.contextTier, undefined)
+  assert.equal(merged?.maxTokens, 64_000)
+
   const raised = mergeXaiCatalog(
-    [{ id: 'grok-4.7', contextWindow: 500_000 }],
+    defaults.models,
     [{ id: 'grok-4.7', contextWindow: 1_000_000 }],
   )
-  assert.equal(raised[0]?.contextWindow, 1_000_000)
+  const raised47 = raised.find(model => model.id === 'grok-4.7')
+  assert.equal(raised47?.contextWindow, 1_000_000, 'a declared listing window stays authoritative')
+  assert.equal(raised47?.standardContextWindow, 1_000_000)
   const parsed = catalogModelFromListing({ id: 'grok-4.7', context_window: 256_000 })
   assert.equal(parsed?.contextWindow, 256_000)
+})
+
+test('O4 explicit configured windows and long opt-in are preserved while unknown models use a conservative fallback', async () => {
+  const configured = mergeXaiCatalog(
+    [{ id: 'grok-4.7', contextWindow: 640_000, maxTokens: 64_000 }],
+    [{ id: 'grok-4.7', name: 'grok-4.7' }],
+  )
+  assert.equal(configured[0]?.contextWindow, 640_000, 'explicitly configured window survives a silent listing')
+
+  const options = resolveAdapterOptions(plainConfig(new Config({
+    defaultContextWindow: 640_000,
+    models: [
+      {
+        id: 'grok-4.7',
+        contextWindow: 600_000,
+        standardContextWindow: 256_000,
+        longContextWindow: 600_000,
+        contextTier: 'long',
+        maxTokens: 64_000,
+      },
+      { id: 'grok-custom', contextWindow: 320_000, maxTokens: 32_000 },
+    ],
+  })))
+  assert.equal(options.defaultContextWindow, 640_000)
+  const adapter = new XaiAdapter({
+    options: () => options,
+    resolveAccessToken: async () => 'unused',
+  })
+  const resolvedLong = await adapter.resolveModel('xai', 'grok-4.7')
+  assert.equal(resolvedLong.context?.contextWindow, 600_000)
+  const resolvedCustom = await adapter.resolveModel('xai', 'grok-custom')
+  assert.equal(resolvedCustom.context?.contextWindow, 320_000)
+  const resolvedUnknown = await adapter.resolveModel('xai', 'grok-9.9-unlisted')
+  assert.equal(resolvedUnknown.context?.contextWindow, 640_000)
+
+  const mergedLong = mergeXaiCatalog(options.models, [{ id: 'grok-4.7', contextWindow: 256_000 }])
+  const long47 = mergedLong.find(model => model.id === 'grok-4.7')
+  assert.equal(long47?.contextWindow, 600_000)
+  assert.equal(long47?.standardContextWindow, 256_000)
+  assert.equal(long47?.contextTier, 'long')
+  const mergedCustom = mergeXaiCatalog(options.models, [{ id: 'grok-custom', name: 'custom' }])
+  assert.equal(mergedCustom.find(model => model.id === 'grok-custom')?.contextWindow, 320_000)
+
+  const defaults = resolveAdapterOptions(plainConfig(new Config({})))
+  const defaultAdapter = new XaiAdapter({
+    options: () => defaults,
+    resolveAccessToken: async () => 'unused',
+  })
+  const resolvedDefault = await defaultAdapter.resolveModel('xai', 'grok-4.7')
+  assert.equal(resolvedDefault.context?.contextWindow, 256_000)
+  const resolvedDefaultUnknown = await defaultAdapter.resolveModel('xai', 'grok-9.9-unlisted')
+  assert.equal(resolvedDefaultUnknown.context?.contextWindow, 256_000)
 })
 
 // ---------------------------------------------------------------------------
