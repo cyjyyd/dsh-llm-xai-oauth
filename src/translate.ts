@@ -1,5 +1,5 @@
 import { EMPTY_RESPONSE_CODE, LlmError, ToolCallId } from '@deepseek-ai/dsh-llm'
-import type { ContentBlock, FinishReason, StreamChunk, TokenUsage } from '@deepseek-ai/dsh-llm'
+import type { ContentBlock, FinishReason, LlmFailure, StreamChunk, TokenUsage } from '@deepseek-ai/dsh-llm'
 import { DONE } from './sse.js'
 import type {
   ResponsesReplayBlock,
@@ -29,20 +29,51 @@ export function mapFinishReason(reason: string): FinishReason {
     case 'stop': return { kind: 'stop' }
     case 'tool_calls': return { kind: 'tool-calls' }
     case 'length': return { kind: 'max-tokens' }
-    default:
+    default: {
+      const label = reason.trim()
       return {
         kind: 'error',
-        failure: { message: `model stopped: ${reason}`, code: reason.toUpperCase() },
+        failure: {
+          message: `model stopped: ${reason}`,
+          code: label.length === 0 ? 'MALFORMED_RESPONSE' : label.toUpperCase(),
+        },
       }
+    }
   }
 }
 
+function tokenCount(value: unknown, label: string): number {
+  if (typeof value !== 'number' || !Number.isFinite(value) || !Number.isInteger(value) || value < 0) {
+    throw new LlmError(`xAI provider returned invalid ${label} token count`, 'MALFORMED_RESPONSE')
+  }
+  return value
+}
+
+function optionalTokenCount(value: unknown, label: string): number | undefined {
+  if (value === undefined) return undefined
+  return tokenCount(value, label)
+}
+
 export function mapUsage(usage: WireUsage): TokenUsage {
-  const cacheRead = usage.prompt_tokens_details?.cached_tokens ?? usage.prompt_cache_hit_tokens
-  const reasoning = usage.completion_tokens_details?.reasoning_tokens
+  if (usage === null || typeof usage !== 'object') {
+    throw new LlmError('xAI provider returned an invalid usage payload', 'MALFORMED_RESPONSE')
+  }
+  const prompt = tokenCount(usage.prompt_tokens, 'prompt')
+  const completion = tokenCount(usage.completion_tokens, 'completion')
+  const cacheRead = optionalTokenCount(
+    usage.prompt_tokens_details?.cached_tokens ?? usage.prompt_cache_hit_tokens,
+    'cached prompt',
+  )
+  if (cacheRead !== undefined && cacheRead > prompt) {
+    throw new LlmError('xAI provider reported cached prompt tokens above the prompt total', 'MALFORMED_RESPONSE')
+  }
+  const reasoning = optionalTokenCount(usage.completion_tokens_details?.reasoning_tokens, 'reasoning')
+  if (reasoning !== undefined && reasoning > completion) {
+    throw new LlmError('xAI provider reported reasoning tokens above the completion total', 'MALFORMED_RESPONSE')
+  }
   return {
-    inputTokens: usage.prompt_tokens - (cacheRead ?? 0),
-    outputTokens: usage.completion_tokens,
+    inputTokens: prompt - (cacheRead ?? 0),
+    outputTokens: completion,
     ...cacheRead !== undefined ? { cacheReadTokens: cacheRead } : {},
     ...reasoning !== undefined ? { reasoningTokens: reasoning } : {},
   }
@@ -83,6 +114,9 @@ export async function* translate(payloads: AsyncIterable<string>): AsyncGenerato
       }
       if (pendingUsage) yield { type: 'usage', usage: pendingUsage }
       const reason = pendingFinish ?? { kind: 'stop' as const }
+      if (reason.kind === 'error') {
+        throw LlmError.fromFailure(reason.failure)
+      }
       yield {
         type: 'finish',
         reason: reason.kind === 'stop' && order.length === 0
@@ -150,11 +184,22 @@ export async function* translate(payloads: AsyncIterable<string>): AsyncGenerato
 
 
 export function mapResponsesUsage(usage: WireResponsesUsage): TokenUsage {
-  const cacheRead = usage.input_tokens_details?.cached_tokens
-  const reasoning = usage.output_tokens_details?.reasoning_tokens
+  if (usage === null || typeof usage !== 'object') {
+    throw new LlmError('xAI provider returned an invalid usage payload', 'MALFORMED_RESPONSE')
+  }
+  const input = tokenCount(usage.input_tokens, 'input')
+  const output = tokenCount(usage.output_tokens, 'output')
+  const cacheRead = optionalTokenCount(usage.input_tokens_details?.cached_tokens, 'cached input')
+  if (cacheRead !== undefined && cacheRead > input) {
+    throw new LlmError('xAI provider reported cached input tokens above the input total', 'MALFORMED_RESPONSE')
+  }
+  const reasoning = optionalTokenCount(usage.output_tokens_details?.reasoning_tokens, 'reasoning')
+  if (reasoning !== undefined && reasoning > output) {
+    throw new LlmError('xAI provider reported reasoning tokens above the output total', 'MALFORMED_RESPONSE')
+  }
   return {
-    inputTokens: usage.input_tokens - (cacheRead ?? 0),
-    outputTokens: usage.output_tokens,
+    inputTokens: input - (cacheRead ?? 0),
+    outputTokens: output,
     ...cacheRead !== undefined ? { cacheReadTokens: cacheRead } : {},
     ...reasoning !== undefined ? { reasoningTokens: reasoning } : {},
   }
@@ -162,7 +207,9 @@ export function mapResponsesUsage(usage: WireResponsesUsage): TokenUsage {
 
 interface ResponsesBlock extends OpenBlock {
   outputIndex?: number
+  itemId?: string
   before?: unknown[]
+  after?: unknown[]
   rawItems?: unknown[]
   rawItem?: unknown
 }
@@ -179,6 +226,14 @@ function eventOutputIndex(event: WireResponsesEvent): number | undefined {
     : undefined
 }
 
+function recordItemId(item: Record<string, unknown> | undefined): string | undefined {
+  return typeof item?.id === 'string' && item.id.length > 0 ? item.id : undefined
+}
+
+function eventItemId(event: WireResponsesEvent): string | undefined {
+  return typeof event.item_id === 'string' && event.item_id.length > 0 ? event.item_id : undefined
+}
+
 function responseError(event: WireResponsesEvent): LlmError {
   const error = recordItem(event.error) ?? recordItem(event.response?.error)
   const message = typeof error?.message === 'string' && error.message.length > 0
@@ -193,10 +248,17 @@ function responsesReasoningText(item: Record<string, unknown>): string {
   const text: string[] = []
   for (const key of ['summary', 'content'] as const) {
     const parts = item[key]
-    if (!Array.isArray(parts)) continue
+    if (parts === undefined || parts === null) continue
+    if (!Array.isArray(parts)) {
+      throw new LlmError(`xAI Responses reasoning ${key} is not an array`, 'MALFORMED_RESPONSE')
+    }
     for (const part of parts) {
       const record = recordItem(part)
-      if (record !== undefined && typeof record.text === 'string') text.push(record.text)
+      if (record === undefined || typeof record.text !== 'string') {
+        const type = typeof record?.type === 'string' ? record.type : 'unknown'
+        throw new LlmError(`unsupported xAI Responses reasoning content part "${type}"`, 'UNSUPPORTED_CONTENT')
+      }
+      text.push(record.text)
     }
   }
   return text.join('')
@@ -204,39 +266,103 @@ function responsesReasoningText(item: Record<string, unknown>): string {
 
 function responsesMessageText(item: Record<string, unknown>): string {
   if (typeof item.content === 'string') return item.content
-  if (!Array.isArray(item.content)) return ''
+  if (item.content === undefined || item.content === null) return ''
+  if (!Array.isArray(item.content)) {
+    throw new LlmError('xAI Responses message content is not a string or array', 'MALFORMED_RESPONSE')
+  }
   const text: string[] = []
   for (const part of item.content) {
     const record = recordItem(part)
-    if (record === undefined || typeof record.text !== 'string') continue
-    if (record.type === 'output_text' || record.type === 'text') text.push(record.text)
+    if (record === undefined) {
+      throw new LlmError('xAI Responses message content part is not an object', 'MALFORMED_RESPONSE')
+    }
+    const type = typeof record.type === 'string' ? record.type : 'unknown'
+    if (type === 'output_text' || type === 'text') {
+      if (typeof record.text !== 'string') {
+        throw new LlmError('xAI Responses message text part is missing text', 'MALFORMED_RESPONSE')
+      }
+      text.push(record.text)
+      continue
+    }
+    throw new LlmError(`unsupported xAI Responses message content part "${type}"`, 'UNSUPPORTED_CONTENT')
   }
   return text.join('')
+}
+
+function validFunctionCall(item: Record<string, unknown>): { callId: string; name: string; arguments: string } {
+  if (typeof item.call_id !== 'string' || item.call_id.trim().length === 0) {
+    throw new LlmError('xAI Responses function_call item is missing a valid call_id', 'MALFORMED_RESPONSE')
+  }
+  if (typeof item.name !== 'string' || item.name.length === 0) {
+    throw new LlmError('xAI Responses function_call item is missing a valid name', 'MALFORMED_RESPONSE')
+  }
+  if (item.arguments !== undefined && typeof item.arguments !== 'string') {
+    throw new LlmError('xAI Responses function_call arguments must be a string', 'MALFORMED_RESPONSE')
+  }
+  return {
+    callId: item.call_id,
+    name: item.name,
+    arguments: typeof item.arguments === 'string' ? item.arguments : '',
+  }
+}
+
+function validateOutputItemType(item: Record<string, unknown>): 'reasoning' | 'message' | 'function_call' {
+  const type = item.type
+  if (type === 'reasoning' || type === 'message' || type === 'function_call') return type
+  const label = typeof type === 'string' && type.length > 0 ? type : 'unknown'
+  throw new LlmError(`unsupported xAI Responses output item type "${label}"`, 'UNSUPPORTED_CONTENT')
+}
+
+function appendCanonicalText(
+  block: ResponsesBlock,
+  canonical: string,
+): string {
+  if (canonical.length === 0) return ''
+  if (block.text.length === 0) {
+    block.text = canonical
+    return canonical
+  }
+  if (canonical === block.text) return ''
+  if (canonical.startsWith(block.text)) {
+    const suffix = canonical.slice(block.text.length)
+    block.text = canonical
+    return suffix
+  }
+  // The terminal item is canonical. Replace the accumulated text in the
+  // closing block without synthesizing a second delta that would duplicate
+  // already-streamed fragments.
+  block.text = canonical
+  return ''
 }
 
 /**
  * Translate OpenAI Responses-compatible SSE events into harness chunks.
  *
- * Delta events feed live text/reasoning/tool-call blocks; the terminal
- * `response.completed`/`response.incomplete` payload is authoritative for raw
- * output items. Those raw items (including encrypted reasoning) are attached to
- * the finish chunk's replayState, aligned one entry per emitted block, so the
- * Host can hand them back on the next tool-loop turn unchanged.
+ * Delta events feed live text/reasoning/tool-call blocks. Identity follows
+ * output_index first, then item id, then (only when unambiguous) call id.
+ * The terminal `response.completed`/`response.incomplete` payload is
+ * authoritative for raw output items; every streamed and terminal-only block
+ * is reconciled one-to-one and raw reasoning/encrypted items stay ordered and
+ * opaque on the finish chunk's replayState.
  */
 export async function* translateResponses(payloads: AsyncIterable<string>): AsyncGenerator<StreamChunk> {
   let nextIndex = 0
   const blocks: ResponsesBlock[] = []
-  const reasoningBlocks = new Map<number | string, ResponsesBlock>()
-  const textBlocks = new Map<number | string, ResponsesBlock>()
-  const toolBlocks = new Map<number | string, ResponsesBlock>()
   const doneItems = new Map<number, WireResponsesOutputItem>()
 
-  function open(kind: ResponsesBlock['kind'], outputIndex?: number): ResponsesBlock {
+  function open(
+    kind: ResponsesBlock['kind'],
+    outputIndex?: number,
+    itemId?: string,
+    callId?: string,
+  ): ResponsesBlock {
     const block: ResponsesBlock = {
       index: nextIndex++,
       kind,
       text: '',
       ...outputIndex === undefined ? {} : { outputIndex },
+      ...itemId === undefined ? {} : { itemId },
+      ...callId === undefined ? {} : { callId },
     }
     blocks.push(block)
     return block
@@ -252,18 +378,71 @@ export async function* translateResponses(payloads: AsyncIterable<string>): Asyn
     }
   }
 
-  function findToolBlock(event: WireResponsesEvent, item?: Record<string, unknown>): ResponsesBlock | undefined {
-    const outputIndex = eventOutputIndex(event)
+  function conflict(message: string): never {
+    throw new LlmError(message, 'MALFORMED_RESPONSE')
+  }
+
+  function resolveBlock(
+    kind: ResponsesBlock['kind'],
+    outputIndex: number | undefined,
+    itemId: string | undefined,
+    callId: string | undefined,
+  ): ResponsesBlock | undefined {
     if (outputIndex !== undefined) {
-      const byIndex = toolBlocks.get(outputIndex)
-      if (byIndex !== undefined) return byIndex
-      const fromBlocks = blocks.find(block => block.kind === 'tool-call' && block.outputIndex === outputIndex)
-      if (fromBlocks !== undefined) return fromBlocks
+      const existing = blocks.find(block => block.outputIndex === outputIndex)
+      if (existing !== undefined) {
+        if (existing.kind !== kind) {
+          conflict(`xAI Responses output_index ${outputIndex} changed block kind`)
+        }
+        if (itemId !== undefined && existing.itemId !== undefined && existing.itemId !== itemId) {
+          conflict(`xAI Responses output_index ${outputIndex} changed item id`)
+        }
+        if (
+          callId !== undefined
+          && existing.kind === 'tool-call'
+          && existing.callId !== undefined
+          && existing.callId !== callId
+        ) {
+          conflict(`xAI Responses output_index ${outputIndex} changed call_id`)
+        }
+        return existing
+      }
+      if (itemId !== undefined) {
+        const adopted = blocks.filter(block =>
+          block.kind === kind && block.outputIndex === undefined && block.itemId === itemId)
+        if (adopted.length === 1) {
+          adopted[0].outputIndex = outputIndex
+          return adopted[0]
+        }
+      }
+      if (callId !== undefined) {
+        const adopted = blocks.filter(block =>
+          block.kind === 'tool-call' && block.outputIndex === undefined && block.callId === callId)
+        if (adopted.length === 1) {
+          adopted[0].outputIndex = outputIndex
+          return adopted[0]
+        }
+      }
+      return undefined
     }
-    const callId = typeof item?.call_id === 'string' ? item.call_id : undefined
-    if (callId !== undefined && callId.length > 0) {
-      const byCall = blocks.find(block => block.kind === 'tool-call' && block.callId === callId)
-      if (byCall !== undefined) return byCall
+    if (itemId !== undefined) {
+      const candidates = blocks.filter(block => block.kind === kind && block.itemId === itemId)
+      if (candidates.length === 1) return candidates[0]
+      if (candidates.length > 1) conflict(`xAI Responses item_id "${itemId}" is ambiguous`)
+    }
+    if (callId !== undefined) {
+      const candidates = blocks.filter(block => block.kind === 'tool-call' && block.callId === callId)
+      if (candidates.length === 1) return candidates[0]
+      if (candidates.length > 1) conflict(`xAI Responses call_id "${callId}" is ambiguous`)
+    }
+    if (kind === 'tool-call' || kind === 'reasoning' || kind === 'text') {
+      const anonymous = blocks.filter(block =>
+        block.kind === kind
+        && block.outputIndex === undefined
+        && block.itemId === undefined
+        && block.callId === undefined)
+      if (anonymous.length === 1) return anonymous[0]
+      if (anonymous.length > 1) conflict('xAI Responses stream has ambiguous anonymous blocks')
     }
     return undefined
   }
@@ -288,134 +467,241 @@ export async function* translateResponses(payloads: AsyncIterable<string>): Asyn
     }
     if (type === 'response.completed' || type === 'response.incomplete') {
       const response: WireResponsesResponse = recordItem(event.response) ?? {}
-      const rawOutput = Array.isArray(response.output)
+      const rawOutput: unknown[] = Array.isArray(response.output)
         ? response.output
         : [...doneItems.entries()].sort(([a], [b]) => a - b).map(([, item]) => item)
 
-      // Reconcile the authoritative output items with the streamed blocks.
-      let synthesized = false
-      if (blocks.length === 0 && rawOutput.length > 0) {
-        // A terminal-only payload is still a complete response; materialize
-        // its output items in order so the harness sees the same blocks.
-        synthesized = true
-        let pending: unknown[] = []
-        for (let outputIndex = 0; outputIndex < rawOutput.length; outputIndex += 1) {
-          const item = recordItem(rawOutput[outputIndex])
-          if (item === undefined) continue
-          if (item.type === 'reasoning') {
-            const reasoningText = responsesReasoningText(item)
-            if (reasoningText.length === 0) {
-              pending.push(item)
+      const responseStatus = typeof response.status === 'string' ? response.status : undefined
+      let finishStatus: 'completed' | 'incomplete'
+      if (type === 'response.incomplete') {
+        if (
+          responseStatus !== undefined
+          && responseStatus !== 'incomplete'
+          && responseStatus !== 'completed'
+        ) {
+          throw new LlmError(`unknown xAI Responses terminal status "${responseStatus}"`, 'MALFORMED_RESPONSE')
+        }
+        finishStatus = 'incomplete'
+      } else if (responseStatus === undefined || responseStatus === 'completed') {
+        finishStatus = 'completed'
+      } else if (responseStatus === 'failed') {
+        throw responseError(event)
+      } else if (responseStatus === 'incomplete') {
+        finishStatus = 'incomplete'
+      } else {
+        throw new LlmError(`unknown xAI Responses terminal status "${responseStatus}"`, 'MALFORMED_RESPONSE')
+      }
+
+      const usageRecord = recordItem(response.usage)
+      const mappedUsage = usageRecord === undefined
+        ? undefined
+        : mapResponsesUsage(response.usage as WireResponsesUsage)
+
+      interface CanonicalItem {
+        item: Record<string, unknown>
+        outputIndex: number
+        type: 'reasoning' | 'message' | 'function_call'
+        text: string
+        itemId?: string
+        callId?: string
+      }
+      const canonical: CanonicalItem[] = []
+      for (let outputIndex = 0; outputIndex < rawOutput.length; outputIndex += 1) {
+        const item = recordItem(rawOutput[outputIndex])
+        if (item === undefined) {
+          throw new LlmError(`xAI Responses output item ${outputIndex} is not an object`, 'MALFORMED_RESPONSE')
+        }
+        const itemType = validateOutputItemType(item)
+        const itemId = recordItemId(item)
+        if (itemType === 'reasoning') {
+          canonical.push({
+            item,
+            outputIndex,
+            type: itemType,
+            text: responsesReasoningText(item),
+            ...itemId === undefined ? {} : { itemId },
+          })
+          continue
+        }
+        if (itemType === 'message') {
+          canonical.push({
+            item,
+            outputIndex,
+            type: itemType,
+            text: responsesMessageText(item),
+            ...itemId === undefined ? {} : { itemId },
+          })
+          continue
+        }
+        const call = validFunctionCall(item)
+        canonical.push({
+          item,
+          outputIndex,
+          type: itemType,
+          text: call.arguments,
+          ...itemId === undefined ? {} : { itemId },
+          callId: call.callId,
+        })
+      }
+
+      const matched = new Set<ResponsesBlock>()
+      let pendingHidden: unknown[] = []
+      const attachBefore = (block: ResponsesBlock): void => {
+        if (pendingHidden.length === 0) return
+        block.before = [...(block.before ?? []), ...pendingHidden]
+        pendingHidden = []
+      }
+
+      for (const entry of canonical) {
+        if (entry.type === 'reasoning') {
+          let block = resolveBlock('reasoning', entry.outputIndex, entry.itemId, undefined)
+          if (entry.text.length === 0) {
+            if (block === undefined) {
+              pendingHidden.push(entry.item)
               continue
             }
-            const block = open('reasoning', outputIndex)
-            block.rawItems = [item]
-            if (pending.length > 0) {
-              block.before = pending
-              pending = []
-            }
+            attachBefore(block)
+            block.rawItems ??= []
+            block.rawItems.push(entry.item)
+            if (entry.itemId !== undefined && block.itemId === undefined) block.itemId = entry.itemId
+            matched.add(block)
+            continue
+          }
+          if (block === undefined) {
+            block = open('reasoning', entry.outputIndex, entry.itemId)
+            block.rawItems = [entry.item]
+            attachBefore(block)
+            matched.add(block)
             yield { type: 'block-start', index: block.index, blockType: 'reasoning' }
-            block.text = reasoningText
-            yield { type: 'reasoning-delta', index: block.index, text: reasoningText }
+            block.text = entry.text
+            yield { type: 'reasoning-delta', index: block.index, text: entry.text }
             continue
           }
-          if (item.type === 'message') {
-            const messageText = responsesMessageText(item)
-            if (messageText.length === 0) continue
-            const block = open('text', outputIndex)
-            if (pending.length > 0) {
-              block.before = pending
-              pending = []
-            }
-            yield { type: 'block-start', index: block.index, blockType: 'text' }
-            block.text = messageText
-            yield { type: 'text-delta', index: block.index, text: messageText }
-            continue
-          }
-          if (item.type === 'function_call') {
-            const block = open('tool-call', outputIndex)
-            block.callId = typeof item.call_id === 'string' ? item.call_id : ''
-            block.name = typeof item.name === 'string' ? item.name : ''
-            block.text = typeof item.arguments === 'string' ? item.arguments : ''
-            block.rawItem = item
-            if (pending.length > 0) {
-              block.before = pending
-              pending = []
-            }
-            yield { type: 'block-start', index: block.index, blockType: 'tool-call' }
-            yield toolDelta(block, block.text)
-          }
-        }
-        if (pending.length > 0 && blocks.length > 0) {
-          const last = blocks.at(-1)
-          if (last !== undefined) last.before = [...(last.before ?? []), ...pending]
-        }
-      }
-      if (!synthesized) for (let outputIndex = 0; outputIndex < rawOutput.length; outputIndex += 1) {
-        const item = recordItem(rawOutput[outputIndex])
-        if (item === undefined) continue
-        if (item.type === 'reasoning') {
-          const matching = blocks.find(block => block.kind === 'reasoning' && block.outputIndex === outputIndex)
-          if (matching !== undefined) {
-            matching.rawItems ??= []
-            matching.rawItems.push(item)
-          } else {
-            const next = blocks.find(block => block.outputIndex !== undefined && block.outputIndex > outputIndex)
-            const target = next ?? blocks.at(-1)
-            if (target !== undefined) {
-              target.before ??= []
-              target.before.push(item)
-            }
+          attachBefore(block)
+          block.rawItems ??= []
+          block.rawItems.push(entry.item)
+          if (entry.itemId !== undefined && block.itemId === undefined) block.itemId = entry.itemId
+          matched.add(block)
+          const suffix = appendCanonicalText(block, entry.text)
+          if (suffix.length > 0) {
+            yield { type: 'reasoning-delta', index: block.index, text: suffix }
           }
           continue
         }
-        if (item.type === 'function_call') {
-          let block = blocks.find(block => block.kind === 'tool-call' && block.outputIndex === outputIndex)
-          if (block === undefined && typeof item.call_id === 'string') {
-            block = blocks.find(candidate => candidate.kind === 'tool-call' && candidate.callId === item.call_id)
+        if (entry.type === 'message') {
+          let block = resolveBlock('text', entry.outputIndex, entry.itemId, undefined)
+          if (entry.text.length === 0) {
+            if (block !== undefined) {
+              attachBefore(block)
+              block.text = ''
+              matched.add(block)
+            }
+            continue
           }
           if (block === undefined) {
-            block = blocks.find(candidate => candidate.kind === 'tool-call' && candidate.rawItem === undefined)
+            block = open('text', entry.outputIndex, entry.itemId)
+            attachBefore(block)
+            matched.add(block)
+            yield { type: 'block-start', index: block.index, blockType: 'text' }
+            block.text = entry.text
+            yield { type: 'text-delta', index: block.index, text: entry.text }
+            continue
           }
-          if (block !== undefined) {
-            block.rawItem = item
-            if (typeof item.call_id === 'string' && item.call_id.length > 0) block.callId = item.call_id
-            if (typeof item.name === 'string' && item.name.length > 0) block.name = item.name
-            if (typeof item.arguments === 'string' && (item.arguments.length > 0 || block.text.length === 0)) {
-              block.text = item.arguments
-            }
+          attachBefore(block)
+          if (entry.itemId !== undefined && block.itemId === undefined) block.itemId = entry.itemId
+          matched.add(block)
+          const suffix = appendCanonicalText(block, entry.text)
+          if (suffix.length > 0) {
+            yield { type: 'text-delta', index: block.index, text: suffix }
           }
+          continue
+        }
+        let block = resolveBlock('tool-call', entry.outputIndex, entry.itemId, entry.callId)
+        if (block === undefined) {
+          block = open('tool-call', entry.outputIndex, entry.itemId, entry.callId)
+          block.name = typeof entry.item.name === 'string' ? entry.item.name : ''
+          block.text = entry.text
+          block.rawItem = entry.item
+          attachBefore(block)
+          matched.add(block)
+          yield { type: 'block-start', index: block.index, blockType: 'tool-call' }
+          yield toolDelta(block, block.text)
+          continue
+        }
+        if (block.callId !== undefined && block.callId !== entry.callId) {
+          conflict(`xAI Responses function_call call_id changed from "${block.callId}" to "${entry.callId}"`)
+        }
+        if (block.callId === undefined) block.callId = entry.callId
+        if (entry.itemId !== undefined && block.itemId === undefined) block.itemId = entry.itemId
+        if (typeof entry.item.name === 'string' && block.name !== entry.item.name) {
+          block.name = entry.item.name
+        }
+        block.rawItem = entry.item
+        attachBefore(block)
+        matched.add(block)
+        const suffix = appendCanonicalText(block, entry.text)
+        if (suffix.length > 0) {
+          yield toolDelta(block, suffix)
         }
       }
 
-      const finishStatus = type === 'response.incomplete'
-        ? 'incomplete'
-        : typeof response.status === 'string' ? response.status : 'completed'
+      for (const block of blocks) {
+        if (matched.has(block) || block.kind !== 'tool-call') continue
+        if (finishStatus === 'completed') {
+          conflict(`xAI Responses streamed function_call block ${block.outputIndex ?? block.index} is missing from terminal output`)
+        }
+      }
+
+      if (pendingHidden.length > 0) {
+        if (blocks.length > 0) {
+          const last = blocks.at(-1)
+          if (last !== undefined) {
+            last.after = [...(last.after ?? []), ...pendingHidden]
+          }
+        } else {
+          const carrier = open('reasoning')
+          carrier.rawItems = pendingHidden
+          carrier.text = ''
+          matched.add(carrier)
+          yield { type: 'block-start', index: carrier.index, blockType: 'reasoning' }
+        }
+        pendingHidden = []
+      }
+
+      for (const block of blocks) {
+        if (block.kind !== 'tool-call') continue
+        if (typeof block.callId !== 'string' || block.callId.trim().length === 0) {
+          conflict('xAI Responses function_call block has no valid call_id')
+        }
+      }
+
+      const visible = blocks.some(block =>
+        block.kind === 'tool-call'
+        || (block.kind === 'text' && block.text.length > 0)
+        || (block.kind === 'reasoning' && block.text.length > 0))
       const blockMetas: ResponsesReplayBlock[] = []
       for (const block of blocks) {
         yield { type: 'block-end', index: block.index, block: closeBlock(block) }
         blockMetas.push({
           kind: block.kind,
           ...block.before !== undefined && block.before.length > 0 ? { before: block.before } : {},
+          ...block.after !== undefined && block.after.length > 0 ? { after: block.after } : {},
           ...block.kind === 'reasoning' && block.rawItems !== undefined && block.rawItems.length > 0
             ? { items: block.rawItems }
             : {},
           ...block.kind === 'tool-call' && block.rawItem !== undefined ? { item: block.rawItem } : {},
         })
       }
-      if (recordItem(response.usage) !== undefined) {
-        yield { type: 'usage', usage: mapResponsesUsage(response.usage as WireResponsesUsage) }
+      if (mappedUsage !== undefined) {
+        yield { type: 'usage', usage: mappedUsage }
       }
       let reason: FinishReason
-      if (finishStatus === 'failed') {
-        throw responseError(event)
-      }
       if (finishStatus === 'incomplete') {
         const detail = response.incomplete_details?.reason
         reason = detail === 'content_filter'
           ? { kind: 'error', failure: { message: `model stopped: ${detail}`, code: 'CONTENT_REFUSED' } }
           : { kind: 'max-tokens' }
-      } else if (blocks.length === 0) {
+      } else if (blocks.length === 0 || !visible) {
         reason = {
           kind: 'error',
           failure: {
@@ -447,50 +733,42 @@ export async function* translateResponses(payloads: AsyncIterable<string>): Asyn
 
     if (type === 'response.output_item.added' || type === 'response.output_item.done') {
       const item = recordItem(event.item)
-      if (item === undefined) continue
-      if (item.type === 'function_call') {
-        const key: number | string = eventOutputIndex(event)
-          ?? (typeof item.call_id === 'string' && item.call_id.length > 0 ? item.call_id : 'function_call')
-        let block = findToolBlock(event, item)
+      if (item === undefined) {
+        throw new LlmError('xAI Responses output_item event has no item object', 'MALFORMED_RESPONSE')
+      }
+      const itemType = validateOutputItemType(item)
+      if (itemType === 'function_call') {
+        const call = validFunctionCall(item)
+        const outputIndex = eventOutputIndex(event)
+        const itemId = recordItemId(item)
+        let block = resolveBlock('tool-call', outputIndex, itemId, call.callId)
         const opened = block === undefined
         if (block === undefined) {
-          block = open('tool-call', eventOutputIndex(event))
-          toolBlocks.set(key, block)
+          block = open('tool-call', outputIndex, itemId, call.callId)
           yield { type: 'block-start', index: block.index, blockType: 'tool-call' }
         } else {
-          toolBlocks.set(key, block)
+          if (block.callId === undefined) block.callId = call.callId
+          if (itemId !== undefined && block.itemId === undefined) block.itemId = itemId
         }
-        const previousId = block.callId
         const previousName = block.name
-        if (typeof item.call_id === 'string' && item.call_id.length > 0) block.callId = item.call_id
-        if (typeof item.name === 'string' && item.name.length > 0) block.name = item.name
-        const identityChanged = block.callId !== previousId || block.name !== previousName
-        const finalArguments = typeof item.arguments === 'string' ? item.arguments : undefined
+        block.name = call.name
+        const identityChanged = block.name !== previousName
         let argumentsDelta = ''
-        let changed = false
-        if (finalArguments !== undefined) {
-          if (finalArguments.length > 0 && block.text.length === 0) {
-            block.text = finalArguments
-            argumentsDelta = finalArguments
-            changed = true
-          } else if (
-            type === 'response.output_item.done'
-            && finalArguments !== block.text
-            && finalArguments.startsWith(block.text)
-          ) {
-            argumentsDelta = finalArguments.slice(block.text.length)
-            block.text = finalArguments
-            changed = true
-          } else if (
-            type === 'response.output_item.done'
-            && finalArguments.length > 0
-            && finalArguments !== block.text
-          ) {
-            block.text = finalArguments
+        if (block.text.length === 0) {
+          argumentsDelta = call.arguments
+          block.text = call.arguments
+        } else if (type === 'response.output_item.done') {
+          if (call.arguments === block.text) {
+            argumentsDelta = ''
+          } else if (call.arguments.startsWith(block.text)) {
+            argumentsDelta = call.arguments.slice(block.text.length)
+            block.text = call.arguments
+          } else {
+            block.text = call.arguments
           }
         }
         if (type === 'response.output_item.done') block.rawItem = item
-        if (opened || changed || identityChanged) {
+        if (opened || identityChanged || argumentsDelta.length > 0) {
           yield toolDelta(block, argumentsDelta)
         }
         continue
@@ -505,45 +783,97 @@ export async function* translateResponses(payloads: AsyncIterable<string>): Asyn
     if (type === 'response.function_call_arguments.delta') {
       if (typeof event.delta !== 'string' || event.delta.length === 0) continue
       const outputIndex = eventOutputIndex(event)
-      const key: number | string = outputIndex ?? 'function_call'
-      let block = findToolBlock(event)
+      const itemId = eventItemId(event)
+      let block = resolveBlock('tool-call', outputIndex, itemId, undefined)
       if (block === undefined) {
-        block = open('tool-call', outputIndex)
-        toolBlocks.set(key, block)
+        block = open('tool-call', outputIndex, itemId)
         yield { type: 'block-start', index: block.index, blockType: 'tool-call' }
+      } else if (itemId !== undefined && block.itemId === undefined) {
+        block.itemId = itemId
       }
       block.text += event.delta
       yield toolDelta(block, event.delta)
       continue
     }
 
-    if (type === 'response.reasoning_summary_text.delta' || type === 'response.reasoning_text.delta') {
-      if (typeof event.delta !== 'string' || event.delta.length === 0) continue
+    if (type === 'response.function_call_arguments.done') {
+      if (typeof event.arguments !== 'string') continue
       const outputIndex = eventOutputIndex(event)
-      const key: number | string = outputIndex ?? 'reasoning'
-      let block = reasoningBlocks.get(key)
+      const itemId = eventItemId(event)
+      let block = resolveBlock('tool-call', outputIndex, itemId, undefined)
+      const opened = block === undefined
       if (block === undefined) {
-        block = open('reasoning', outputIndex)
-        reasoningBlocks.set(key, block)
-        yield { type: 'block-start', index: block.index, blockType: 'reasoning' }
+        block = open('tool-call', outputIndex, itemId)
+        yield { type: 'block-start', index: block.index, blockType: 'tool-call' }
+      } else if (itemId !== undefined && block.itemId === undefined) {
+        block.itemId = itemId
       }
-      block.text += event.delta
-      yield { type: 'reasoning-delta', index: block.index, text: event.delta }
+      const suffix = appendCanonicalText(block, event.arguments)
+      if (suffix.length > 0 || (opened && event.arguments.length > 0)) {
+        yield toolDelta(block, suffix.length > 0 ? suffix : event.arguments)
+      }
       continue
     }
 
-    if (type === 'response.output_text.delta') {
-      if (typeof event.delta !== 'string' || event.delta.length === 0) continue
+    if (
+      type === 'response.reasoning_summary_text.delta'
+      || type === 'response.reasoning_text.delta'
+      || type === 'response.reasoning_summary_text.done'
+      || type === 'response.reasoning_text.done'
+    ) {
+      const isDelta = type.endsWith('.delta')
+      const text = isDelta
+        ? typeof event.delta === 'string' ? event.delta : ''
+        : typeof event.text === 'string' ? event.text : ''
+      if (text.length === 0) continue
       const outputIndex = eventOutputIndex(event)
-      const key: number | string = outputIndex ?? 'text'
-      let block = textBlocks.get(key)
+      const itemId = eventItemId(event)
+      let block = resolveBlock('reasoning', outputIndex, itemId, undefined)
       if (block === undefined) {
-        block = open('text', outputIndex)
-        textBlocks.set(key, block)
-        yield { type: 'block-start', index: block.index, blockType: 'text' }
+        block = open('reasoning', outputIndex, itemId)
+        yield { type: 'block-start', index: block.index, blockType: 'reasoning' }
+      } else if (itemId !== undefined && block.itemId === undefined) {
+        block.itemId = itemId
       }
-      block.text += event.delta
-      yield { type: 'text-delta', index: block.index, text: event.delta }
+      if (isDelta) {
+        const suffix = appendCanonicalText(block, block.text + text)
+        if (suffix.length > 0) {
+          yield { type: 'reasoning-delta', index: block.index, text: suffix }
+        }
+      } else {
+        const suffix = appendCanonicalText(block, text)
+        if (suffix.length > 0) {
+          yield { type: 'reasoning-delta', index: block.index, text: suffix }
+        }
+      }
+      continue
+    }
+
+    if (type === 'response.output_text.delta' || type === 'response.output_text.done') {
+      const text = type.endsWith('.delta')
+        ? typeof event.delta === 'string' ? event.delta : ''
+        : typeof event.text === 'string' ? event.text : ''
+      if (text.length === 0) continue
+      const outputIndex = eventOutputIndex(event)
+      const itemId = eventItemId(event)
+      let block = resolveBlock('text', outputIndex, itemId, undefined)
+      if (block === undefined) {
+        block = open('text', outputIndex, itemId)
+        yield { type: 'block-start', index: block.index, blockType: 'text' }
+      } else if (itemId !== undefined && block.itemId === undefined) {
+        block.itemId = itemId
+      }
+      if (type.endsWith('.delta')) {
+        const suffix = appendCanonicalText(block, block.text + text)
+        if (suffix.length > 0) {
+          yield { type: 'text-delta', index: block.index, text: suffix }
+        }
+      } else {
+        const suffix = appendCanonicalText(block, text)
+        if (suffix.length > 0) {
+          yield { type: 'text-delta', index: block.index, text: suffix }
+        }
+      }
       continue
     }
   }

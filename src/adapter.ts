@@ -453,6 +453,7 @@ export class XaiAdapter extends LlmAdapter {
     )
     let iterator = startRequest(accessToken)[Symbol.asyncIterator]()
     let exhausted = false
+    let emitted = false
     try {
       while (true) {
         const result = await watchdog.next(iterator)
@@ -460,11 +461,13 @@ export class XaiAdapter extends LlmAdapter {
           exhausted = true
           return
         }
+        emitted = true
         yield result.value
       }
     } catch (error: unknown) {
       if (
-        error instanceof LlmError
+        !emitted
+        && error instanceof LlmError
         && this.config.refreshAccessToken !== undefined
         && (error.code === 'AUTH' || error.failure.status === 401 || error.failure.status === 403)
       ) {
@@ -479,6 +482,7 @@ export class XaiAdapter extends LlmAdapter {
               exhausted = true
               return
             }
+            emitted = true
             yield result.value
           }
         } catch (retryError: unknown) {
@@ -624,14 +628,22 @@ export class XaiAdapter extends LlmAdapter {
       backend === 'responses' ? { requireDone: false } : undefined,
     )
     const chunks = backend === 'responses' ? translateResponses(payloads) : translate(payloads)
+    let lastUsage: Extract<StreamChunk, { type: 'usage' }> | undefined
     for await (const chunk of chunks) {
       if (chunk.type === 'usage') {
-        if (options.purpose !== 'compaction' && options.purpose !== 'session-title') {
-          this.lastPrompt.set(key, {
-            promptTokens: promptTokensFromUsage(chunk.usage),
-            estimate: budget.estimate,
-          })
-        }
+        lastUsage = chunk
+      }
+      if (
+        chunk.type === 'finish'
+        && lastUsage !== undefined
+        && (chunk.reason.kind === 'stop' || chunk.reason.kind === 'tool-calls')
+        && options.purpose !== 'compaction'
+        && options.purpose !== 'session-title'
+      ) {
+        this.lastPrompt.set(key, {
+          promptTokens: promptTokensFromUsage(lastUsage.usage),
+          estimate: budget.estimate,
+        })
       }
       yield chunk
     }

@@ -40,6 +40,58 @@ export interface RequestDefaults {
   reasoningEffort?: XaiReasoningEffort
 }
 
+interface ToolPairing {
+  noteCall(id: string): void
+  noteResult(id: string): void
+  noteLegacyResult(id: string): void
+  finish(): void
+}
+
+function createToolPairing(): ToolPairing {
+  const declared = new Set<string>()
+  const matched = new Set<string>()
+  const noteCall = (id: string): void => {
+    if (typeof id !== 'string' || id.trim().length === 0) {
+      throw new LlmError('xAI assistant tool call is missing its tool call id', 'INVALID_REQUEST')
+    }
+    if (declared.has(id)) {
+      throw new LlmError(`xAI assistant declared duplicate tool call id "${id}"`, 'INVALID_REQUEST')
+    }
+    declared.add(id)
+  }
+  const noteResult = (id: string): void => {
+    if (typeof id !== 'string' || id.trim().length === 0) {
+      throw new LlmError('xAI tool result is missing its tool call id', 'INVALID_REQUEST')
+    }
+    if (!declared.has(id)) {
+      throw new LlmError(`xAI tool result "${id}" has no matching tool call`, 'INVALID_REQUEST')
+    }
+    if (matched.has(id)) {
+      throw new LlmError(`xAI tool result "${id}" is a duplicate for one tool call`, 'INVALID_REQUEST')
+    }
+    matched.add(id)
+  }
+  return {
+    noteCall,
+    noteResult,
+    noteLegacyResult(id: string) {
+      if (declared.has(id) || declared.size > 0) {
+        noteResult(id)
+        return
+      }
+      // 0.1.5 standalone tool-result compatibility: a legacy nested result
+      // without any assistant call in the same request stays pass-through.
+    },
+    finish() {
+      for (const id of declared) {
+        if (!matched.has(id)) {
+          throw new LlmError(`xAI tool call "${id}" has no matching result`, 'INVALID_REQUEST')
+        }
+      }
+    },
+  }
+}
+
 function imageDataUrl(mediaType: string, base64: string): string {
   return `data:${mediaType};base64,${base64}`
 }
@@ -177,6 +229,7 @@ export function serializeMessages(
   images: ImageDataByAttachmentId = new Map(),
 ): WireMessage[] {
   const wire: WireMessage[] = []
+  const pairing = createToolPairing()
   for (const message of messages) {
     if (message.role === 'developer') continue
     if (message.role === 'system') {
@@ -186,6 +239,9 @@ export function serializeMessages(
     }
     if (message.role === 'assistant') {
       assertRoleTextOnly('assistant', message.content)
+      for (const block of message.content) {
+        if (block.type === 'tool-call') pairing.noteCall(block.id)
+      }
       wire.push(serializeAssistant(message))
       continue
     }
@@ -194,6 +250,7 @@ export function serializeMessages(
       if (toolCallId === undefined || toolCallId.length === 0) {
         throw new LlmError('xAI tool result is missing its tool call id', 'INVALID_REQUEST')
       }
+      pairing.noteResult(toolCallId)
       wire.push(toolWireMessage(toolCallId, message.content, images))
       continue
     }
@@ -210,9 +267,11 @@ export function serializeMessages(
       })
     }
     for (const result of legacyResults) {
+      pairing.noteLegacyResult(result.toolCallId)
       wire.push(toolWireMessage(result.toolCallId, result.content, images))
     }
   }
+  pairing.finish()
   return wire
 }
 
@@ -275,10 +334,19 @@ function readReplayState(message: RequestMessage): ResponsesReplayState | undefi
   if (state.protocol !== 'responses') return undefined
   const response = state.response
   if (!isRecord(response)) return undefined
-  const blocks = Array.isArray(state.blocks)
-    ? state.blocks.filter((block): block is ResponsesReplayBlock => isRecord(block) && typeof block.kind === 'string')
-    : []
+  if (!Array.isArray(state.blocks)) return undefined
+  const blocks: ResponsesReplayBlock[] = []
+  for (const candidate of state.blocks) {
+    if (!isRecord(candidate) || typeof candidate.kind !== 'string') return undefined
+    if (candidate.kind !== 'text' && candidate.kind !== 'reasoning' && candidate.kind !== 'tool-call') {
+      return undefined
+    }
+    blocks.push(candidate as unknown as ResponsesReplayBlock)
+  }
   if (blocks.length !== message.content.length) return undefined
+  const expectedKinds = message.content.map(block =>
+    block.type === 'reasoning' ? 'reasoning' : block.type === 'text' ? 'text' : block.type === 'tool-call' ? 'tool-call' : undefined)
+  if (blocks.some((block, position) => block.kind !== expectedKinds[position])) return undefined
   return {
     protocol: 'responses',
     response: {
@@ -304,38 +372,46 @@ function replayItem(value: unknown): Record<string, unknown> | undefined {
   return copy
 }
 
-function pushReplayItems(target: WireResponsesInputItem[], items: unknown): void {
+function pushReplayReasoningItems(target: WireResponsesInputItem[], items: unknown): void {
   if (!Array.isArray(items)) return
   for (const raw of items) {
     const item = replayItem(raw)
-    if (item !== undefined) target.push(item)
+    if (item === undefined || item.type !== 'reasoning') {
+      throw new LlmError('xAI Responses replay metadata contains a non-reasoning item', 'INVALID_REPLAY_STATE')
+    }
+    target.push(item as WireResponsesInputItem)
   }
 }
 
 function responsesAssistantItems(
   message: RequestMessage,
   replay: ResponsesReplayState | undefined,
+  pairing: ToolPairing,
 ): WireResponsesInputItem[] {
   assertRoleTextOnly('assistant', message.content, 'responses')
   const items: WireResponsesInputItem[] = []
   const blocks = replay?.blocks
   message.content.forEach((block, position) => {
     const meta = blocks?.[position]
-    if (meta !== undefined) pushReplayItems(items, meta.before)
+    if (meta !== undefined) pushReplayReasoningItems(items, meta.before)
     if (block.type === 'reasoning') {
-      if (meta?.kind === 'reasoning') pushReplayItems(items, meta.items)
+      if (meta?.kind === 'reasoning') pushReplayReasoningItems(items, meta.items)
+      if (meta !== undefined) pushReplayReasoningItems(items, meta.after)
       return
     }
     if (block.type === 'text') {
-      if (block.text.length === 0) return
-      items.push({
-        type: 'message',
-        role: 'assistant',
-        content: [{ type: 'output_text', text: block.text }],
-      })
+      if (block.text.length > 0) {
+        items.push({
+          type: 'message',
+          role: 'assistant',
+          content: [{ type: 'output_text', text: block.text }],
+        })
+      }
+      if (meta !== undefined) pushReplayReasoningItems(items, meta.after)
       return
     }
     if (block.type === 'tool-call') {
+      pairing.noteCall(block.id)
       const raw = meta?.kind === 'tool-call' ? replayItem(meta.item) : undefined
       if (
         raw !== undefined
@@ -353,6 +429,7 @@ function responsesAssistantItems(
           arguments: block.arguments,
         })
       }
+      if (meta !== undefined) pushReplayReasoningItems(items, meta.after)
     }
   })
   return items
@@ -363,6 +440,7 @@ function serializeResponsesInput(
   images: ImageDataByAttachmentId = new Map(),
 ): WireResponsesInputItem[] {
   const input: WireResponsesInputItem[] = []
+  const pairing = createToolPairing()
   for (const message of messages) {
     if (message.role === 'developer') continue
     if (message.role === 'system') {
@@ -371,7 +449,7 @@ function serializeResponsesInput(
       continue
     }
     if (message.role === 'assistant') {
-      input.push(...responsesAssistantItems(message, readReplayState(message)))
+      input.push(...responsesAssistantItems(message, readReplayState(message), pairing))
       continue
     }
     if (message.role === 'tool') {
@@ -379,6 +457,7 @@ function serializeResponsesInput(
       if (toolCallId === undefined || toolCallId.length === 0) {
         throw new LlmError('xAI tool result is missing its tool call id', 'INVALID_REQUEST')
       }
+      pairing.noteResult(toolCallId)
       input.push({
         type: 'function_call_output',
         call_id: toolCallId,
@@ -399,6 +478,7 @@ function serializeResponsesInput(
       })
     }
     for (const result of legacyResults) {
+      pairing.noteLegacyResult(result.toolCallId)
       input.push({
         type: 'function_call_output',
         call_id: result.toolCallId,
@@ -406,6 +486,7 @@ function serializeResponsesInput(
       })
     }
   }
+  pairing.finish()
   return input
 }
 

@@ -46,6 +46,36 @@
     "turn2": {
       "answer": "FIXTURE_ANSWER: the marker is blue-lantern-42.",
       "expectedMarker": "blue-lantern-42"
+    },
+    "multiTurn": {
+      "note": "Synthetic 3-turn local tool loop over the same non-private toy fixture; it is not a live Grok/DSH run.",
+      "turn2": {
+        "reasoning": "I should read the other fixture files in parallel.",
+        "encryptedReasoning": "synthetic-encrypted-reasoning-multi-turn",
+        "reasoningItemId": "rs_fixture_multi_1",
+        "toolCalls": [
+          {
+            "outputIndex": 1,
+            "id": "call_fixture_2a",
+            "itemId": "fc_fixture_2a",
+            "name": "read",
+            "arguments": "{\"file_path\":\"notes.txt\"}",
+            "expectedMarker": "copper-heron-17"
+          },
+          {
+            "outputIndex": 2,
+            "id": "call_fixture_2b",
+            "itemId": "fc_fixture_2b",
+            "name": "read",
+            "arguments": "{\"file_path\":\"package.json\"}",
+            "expectedMarker": "tiny-readonly-fixture"
+          }
+        ]
+      },
+      "turn3": {
+        "answer": "MULTI_TURN_ANSWER: blue-lantern-42 copper-heron-17 tiny-readonly-fixture.",
+        "expectedMarkers": ["blue-lantern-42", "copper-heron-17", "tiny-readonly-fixture"]
+      }
     }
   },
   "chatBaseline": {

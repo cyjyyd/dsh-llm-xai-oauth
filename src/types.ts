@@ -222,6 +222,8 @@ export interface ResponsesReplayBlock {
   kind: 'text' | 'reasoning' | 'tool-call'
   /** Raw output items that must be replayed immediately before this block. */
   before?: unknown[]
+  /** Raw output items that must be replayed immediately after this block. */
+  after?: unknown[]
   /** Raw reasoning output items represented by this reasoning block. */
   items?: unknown[]
   /** Raw function_call output item represented by this tool-call block. */
