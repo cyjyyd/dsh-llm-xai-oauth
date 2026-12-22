@@ -47,7 +47,7 @@ interface ToolPairing {
   finish(): void
 }
 
-function createToolPairing(): ToolPairing {
+function createToolPairing(allowLegacyStandalone: boolean): ToolPairing {
   const declared = new Set<string>()
   const matched = new Set<string>()
   const noteCall = (id: string): void => {
@@ -75,7 +75,7 @@ function createToolPairing(): ToolPairing {
     noteCall,
     noteResult,
     noteLegacyResult(id: string) {
-      if (declared.has(id) || declared.size > 0) {
+      if (declared.has(id) || declared.size > 0 || !allowLegacyStandalone) {
         noteResult(id)
         return
       }
@@ -221,15 +221,18 @@ function toolWireMessage(
  * Either way the wire is an OpenAI `tool` message keyed by the call id.
  *
  * `file` blocks and offloaded images are projected to text by the harness
- * before dispatch, and `developer` messages (0.1.7 tool-set changes) have no
- * producer yet. Unknown roles and block types fall through as a no-op.
+ * before dispatch. A newer agent loop can produce `developer` tool-change
+ * messages, but the Host's `projectToolUpdates()` removes them for this route
+ * because it does not declare `toolUpdate`; the serializer drops them as well
+ * instead of inventing a role. Unknown roles and block types fall through as a
+ * no-op.
  */
 export function serializeMessages(
   messages: readonly RequestMessage[],
   images: ImageDataByAttachmentId = new Map(),
 ): WireMessage[] {
   const wire: WireMessage[] = []
-  const pairing = createToolPairing()
+  const pairing = createToolPairing(true)
   for (const message of messages) {
     if (message.role === 'developer') continue
     if (message.role === 'system') {
@@ -440,7 +443,7 @@ function serializeResponsesInput(
   images: ImageDataByAttachmentId = new Map(),
 ): WireResponsesInputItem[] {
   const input: WireResponsesInputItem[] = []
-  const pairing = createToolPairing()
+  const pairing = createToolPairing(false)
   for (const message of messages) {
     if (message.role === 'developer') continue
     if (message.role === 'system') {

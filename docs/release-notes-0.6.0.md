@@ -44,6 +44,29 @@ release line.
   abort/error behavior, and records that rc.4's `projectToolUpdates()` strips
   developer tool-change messages for routes without `toolUpdate` (which this
   adapter does not declare).
+- **O2 offline reliability fixes.** Responses stream translation now keys
+  blocks by `output_index`, then item id, then only unambiguous `call_id`;
+  terminal canonical output reconciles terminal-only items, missing/duplicate
+  and out-of-order events, and rejects invalid `call_id`, unknown output items
+  and unsupported image content. Ordered opaque reasoning/encrypted items
+  (including empty summary and trailing items) replay in order without
+  fabrication; tool results pair one-to-one with their original call id;
+  replay metadata cannot inject tool calls. Auth refresh/replay is gated on
+  having emitted no output yet, unknown/incomplete finishes and anomalous usage
+  fail closed, and only successful `stop`/`tool-calls` usage becomes a budget
+  sample. The fixture now covers a 3-turn tool loop with concurrent fragmented
+  calls (local synthetic mock only).
+- **O4 offline budget/cache/compaction fixes.** Anonymous requests no longer
+  share a prompt sample; samples are scoped by session, opaque account token
+  fingerprint, model, backend and context tier with a 30-minute TTL, 256-entry
+  cap and explicit clear, and a late older turn cannot overwrite a newer one.
+  `mergeXaiCatalog` keeps a live listing's standard 256K window instead of
+  silently taking a 500K fallback; an explicit per-model `contextTier: "long"`
+  plus `longContextWindow` opt-in preserves the long tier while recording
+  `standardContextWindow`. First requests use the local estimate (including a
+  conservative image-tile heuristic) for early overflow and compaction clamp;
+  compaction keeps tool pairing/history order. No native compact endpoint,
+  cache header or fabricated usage/meter field was added.
 - **Excluded from absorption:** `e5f370e`'s header-ordering fix is already in
   v0.5.1 (`8b7493d`/`8c1626d`), so it was not duplicated. The old worktree's
   untracked `.dispatch/`, `.dsh/`, `.home/`, `.tmp/` trees were preserved
@@ -84,9 +107,11 @@ release line.
   `0.6.0-dev.0`, `version-exemptions` `{}`, and `--dump-config` includes
   `# == dsh-llm-xai-oauth` / `- id: llm-xai-oauth`.
   - `tui`: base-backed custom profile (this rc.4 does not ship a TUI app
-    bundle); it ran until the 12 s timeout (rc 124), with empty stdout/stderr,
-    and the local loopback mock received `GET /v1/billing?format=credits`,
-    `GET /v1/user?include=subscription`, and `GET /v1/models`.
+    bundle); the bounded boot smoke was stopped by its timeout (rc 124) with
+    empty stdout/stderr and the local loopback mock received
+    `GET /v1/billing?format=credits`,
+    `GET /v1/user?include=subscription`, and `GET /v1/models`. This is a
+    bounded profile/plugin load smoke, **not an interactive TUI pass**.
   - `headless`: with the isolated test `DSH_HOME`'s `settings.yaml` selecting
     `xai`/`grok-4.7`/`high`, the first run imported that settings file into
     the isolated profile and (before import applied) exited 1 with
@@ -104,10 +129,11 @@ release line.
 ## Verification
 
 - `npm run typecheck` — pass.
-- `npm test` (build + Node suite, Node `v24.24.0`) — 196 tests, 196 pass,
+- `npm test` (build + Node suite, Node `v24.24.0`) — 231 tests, 231 pass,
   0 fail, 0 skipped. The suite includes the existing 0.5.1 tests plus the
-  reviewed Responses tests, the two-turn Chat/Responses fixture replays, and
-  the O1 offline synthesis tests.
+  reviewed Responses tests, the two/three-turn Chat/Responses fixture replays,
+  the O1 offline synthesis tests, and the O2/O4 RED-first reliability and
+  budget tests.
 - Packed candidate metadata (final hash is recorded in the delivery report so
   the file cannot claim a hash of itself): tarball version `0.6.0-dev.0`,
   75 files, `license: "SEE LICENSE IN LICENSE"`, and `dshReleases` including
@@ -118,11 +144,17 @@ release line.
   See [tool-loop-benchmark-0.6.0.md](tool-loop-benchmark-0.6.0.md) for the
   O1 comparison and remaining live-proxy stop point.
 
-## Next-order focus
+## Remaining live verification
 
-O2 (Responses reliable tool-chain contract) and O4 (context budget/cache
-scoping) are planned separately in the OAUTH-060-O0-O1-INTEGRATION report.
-This integration does not claim those issues are fixed. In particular, the
-existing `sessionBudgetKey` collision for calls without a session id and the
-256K-standard/500K-long tier merge remain identified O4 work, not changes
-made here. Real Grok/Grok Build comparison requires separate Owner approval.
+O2 (Responses reliable tool-chain contract) and O4 (context budget/cache/
+compaction boundaries) were completed offline in
+`OAUTH-060-O2-O4-OFFLINE-01`; all evidence remains local loopback mock
+traffic, not native Grok, Grok Build or subscription-proxy validation.
+Unverified live items: `/models` `api_backend` values and actual
+standard/long tier entitlement, real parallel/fragmented/encrypted reasoning
+replay and unknown-item behavior, provider-side streaming error/auth/usage
+semantics, whether any native cache/compact contract exists, and real
+token/cache/credit accounting. Whether `maxTokens`/reasoning-effort wire
+claims (`xhigh`, `summary: "concise"`) match the live subscription proxy is
+listed as an O3 follow-up. A low-cost real native comparison requires
+separate Owner authorization and must not be inferred from public docs.

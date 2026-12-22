@@ -196,7 +196,7 @@ agent-default-model:
 
 | 模型 | 上下文 | 输出上限 | 思考强度 |
 | --- | --- | --- | --- |
-| `grok-4.7` | 500K（订阅列表的标准档是 256K，插件保留更大的长上下文） | 64K | off / low / medium / high / xhigh |
+| `grok-4.7` | 500K 静态回退；实时列表标准窗 256K 保守保留，除非显式配置 long 档 | 64K | off / low / medium / high / xhigh |
 | `grok-4.5` | 500K | 64K | off / low / medium / high |
 | `grok-4.3` | 1M | 30K | off / low / medium / high |
 
@@ -204,7 +204,9 @@ DeepSeek 风格选择器里的 `max` 会映射成 `xhigh`。
 
 可选配置是 `baseURL`、`reasoningEffort`、`models` 和重试 / 空闲超时。它们写在 profile patch 里，和 dsh `0.2.x` 的其它设置同一处；字段是 volatile 的，改完不用重启，下一次请求再生效。
 
-超长 SuperGrok 会话会把 500K 窗口填满，下一轮 `max_tokens` 装不下时代理常回笼统的 HTTP 400 `INVALID_REQUEST`。从 0.1.3 起，适配器用上一轮用量推算下一次 prompt；剩余上下文装不下请求的补全时，会抛 `CONTEXT_WINDOW_EXCEEDED`，让 harness 走溢出压缩再试。压缩 / 标题请求仍会发出，并把 `max_tokens` 钳到剩余窗口。
+在 `0.6.0-dev` 中，实时 `/models` 返回的上下文窗口按服务标准档处理，不再被更大的静态回退静默覆盖。每个模型可用 `contextTier: "long"` 加 `longContextWindow`（以及可选 `standardContextWindow`）显式选择 long 档；未配置时使用保守的列表窗口。不假定订阅代理提供长上下文或原生压缩端点。
+
+超长 SuperGrok 会话会把所选窗口填满，下一轮 `max_tokens` 装不下时代理常回笼统的 HTTP 400 `INVALID_REQUEST`。从 0.1.3 起，适配器用上一轮用量推算下一次 prompt；剩余上下文装不下请求的补全时，会抛 `CONTEXT_WINDOW_EXCEEDED`，让 harness 走溢出压缩再试。从 `0.6.0-dev` 起，尚无可靠样本时也会用当前请求估算（含保守的本地图像估算），样本按会话、账户指纹、模型、后端与上下文档位隔离，带 30 分钟有界 TTL 与显式清理；压缩 / 标题请求仍会发出并把 `max_tokens` 钳到剩余窗口，且不覆盖正式样本。工具结果必须与原 `call_id` 一一对应；已开始输出的回复不会自动刷新或重放。
 
 ## 401 / 过期排查
 

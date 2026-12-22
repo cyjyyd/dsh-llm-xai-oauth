@@ -193,6 +193,9 @@ const catalogModel = z.object({
   name: z.string(),
   description: z.string(),
   contextWindow: z.number().step(1).min(1),
+  standardContextWindow: z.number().step(1).min(1),
+  longContextWindow: z.number().step(1).min(1),
+  contextTier: z.union(['standard', 'long']),
   maxTokens: z.number().step(1).min(1),
   inputModalities: z.array(z.union(['text', 'image'])),
   reasoningEfforts: z.array(z.union(['off', 'low', 'medium', 'high', 'xhigh'])),
@@ -241,6 +244,9 @@ function resolveModels(models: readonly XaiCatalogModel[] | undefined): XaiCatal
       ...model.name === undefined ? {} : { name: model.name },
       ...model.description === undefined ? {} : { description: model.description },
       ...model.contextWindow === undefined ? {} : { contextWindow: model.contextWindow },
+      ...model.standardContextWindow === undefined ? {} : { standardContextWindow: model.standardContextWindow },
+      ...model.longContextWindow === undefined ? {} : { longContextWindow: model.longContextWindow },
+      ...model.contextTier === undefined ? {} : { contextTier: model.contextTier },
       ...model.maxTokens === undefined ? {} : { maxTokens: model.maxTokens },
       ...model.inputModalities === undefined || model.inputModalities.length === 0
         ? { inputModalities: ['text', 'image'] as const }

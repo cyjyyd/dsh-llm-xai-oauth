@@ -252,6 +252,37 @@ test('O2 Responses materializes a terminal-only message in a mixed stream and ke
   assert.equal(chunks.at(-1)?.replayState?.blocks?.length, blocks.length)
 })
 
+test('O2 Responses reconciles duplicate and out-of-order events plus missing deltas from canonical items', async () => {
+  const item = {
+    type: 'function_call',
+    id: 'fc_order',
+    call_id: 'call_order',
+    name: 'read',
+    arguments: '{"file_path":"README.md"}',
+  }
+  const chunks = await collect(translateResponses(payloads([
+    // A delta may arrive before output_item.added and be duplicated.
+    { type: 'response.function_call_arguments.delta', output_index: 0, item_id: 'fc_order', delta: '{"file_path":' },
+    { type: 'response.output_item.added', output_index: 0, item: { ...item, arguments: '' } },
+    { type: 'response.output_item.added', output_index: 0, item: { ...item, arguments: '' } },
+    { type: 'response.function_call_arguments.delta', output_index: 0, item_id: 'fc_order', delta: '{"file_path":' },
+    // A done event carries the canonical arguments when deltas are missing/duplicated.
+    { type: 'response.function_call_arguments.done', output_index: 0, item_id: 'fc_order', arguments: item.arguments },
+    { type: 'response.output_item.done', output_index: 0, item: { ...item, status: 'completed' } },
+    completed([{ ...item, status: 'completed' }]),
+  ])))
+  const blocks = blockEnds(chunks)
+  assert.equal(blocks.length, 1)
+  assert.deepEqual(blocks[0], {
+    type: 'tool-call',
+    id: 'call_order',
+    name: 'read',
+    arguments: '{"file_path":"README.md"}',
+  })
+  assert.equal(chunks.at(-1)?.replayState?.blocks?.length, 1)
+  assert.equal(chunks.at(-1)?.replayState?.blocks?.[0]?.item?.arguments, item.arguments)
+})
+
 test('O2 Responses rejects a function_call item without a valid call_id instead of completing it', async () => {
   for (const badCallId of [undefined, '', '   ', 42]) {
     const item = {
@@ -698,6 +729,7 @@ test('O2 Chat unknown finish_reason fails instead of yielding a completed tool c
     }
     assert.equal(failure?.code, 'MYSTERY_FINISH')
     assert.equal(chunks.some(chunk => chunk.type === 'finish'), false)
+    assert.equal(chunks.some(chunk => chunk.type === 'block-end' && chunk.block.type === 'tool-call'), false)
   } finally {
     await closeServer(server)
   }

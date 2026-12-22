@@ -1,5 +1,5 @@
 import { EMPTY_RESPONSE_CODE, LlmError, ToolCallId } from '@deepseek-ai/dsh-llm'
-import type { ContentBlock, FinishReason, LlmFailure, StreamChunk, TokenUsage } from '@deepseek-ai/dsh-llm'
+import type { ContentBlock, FinishReason, StreamChunk, TokenUsage } from '@deepseek-ai/dsh-llm'
 import { DONE } from './sse.js'
 import type {
   ResponsesReplayBlock,
@@ -109,14 +109,14 @@ export async function* translate(payloads: AsyncIterable<string>): AsyncGenerato
 
   for await (const payload of payloads) {
     if (payload === DONE) {
-      for (const block of order) {
-        yield { type: 'block-end', index: block.index, block: closeBlock(block) }
-      }
-      if (pendingUsage) yield { type: 'usage', usage: pendingUsage }
       const reason = pendingFinish ?? { kind: 'stop' as const }
       if (reason.kind === 'error') {
         throw LlmError.fromFailure(reason.failure)
       }
+      for (const block of order) {
+        yield { type: 'block-end', index: block.index, block: closeBlock(block) }
+      }
+      if (pendingUsage) yield { type: 'usage', usage: pendingUsage }
       yield {
         type: 'finish',
         reason: reason.kind === 'stop' && order.length === 0
@@ -471,6 +471,9 @@ export async function* translateResponses(payloads: AsyncIterable<string>): Asyn
         ? response.output
         : [...doneItems.entries()].sort(([a], [b]) => a - b).map(([, item]) => item)
 
+      if (response.status !== undefined && typeof response.status !== 'string') {
+        throw new LlmError('xAI Responses terminal status is not a string', 'MALFORMED_RESPONSE')
+      }
       const responseStatus = typeof response.status === 'string' ? response.status : undefined
       let finishStatus: 'completed' | 'incomplete'
       if (type === 'response.incomplete') {

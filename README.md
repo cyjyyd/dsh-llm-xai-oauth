@@ -209,7 +209,7 @@ In the `0.6.0-dev` candidate, the adapter follows each model's live `api_backend
 
 | Model | Context | Output cap | Reasoning efforts |
 | --- | --- | --- | --- |
-| `grok-4.7` | 500K (the subscription listing's standard tier is 256K; the plugin keeps the larger long context) | 64K | off / low / medium / high / xhigh |
+| `grok-4.7` | 500K static fallback; live listing standard 256K kept conservative unless an explicit long tier is configured | 64K | off / low / medium / high / xhigh |
 | `grok-4.5` | 500K | 64K | off / low / medium / high |
 | `grok-4.3` | 1M | 30K | off / low / medium / high |
 
@@ -217,7 +217,9 @@ In the `0.6.0-dev` candidate, the adapter follows each model's live `api_backend
 
 Optional plugin settings are `baseURL`, `reasoningEffort`, `models`, and the retry / idle timeout. They live in the profile patch, the same place every other dsh `0.2.x` setting lives, and a change reaches the next request without a restart because the fields are volatile.
 
-Long SuperGrok chats can fill the 500K window and then 400 with a generic `INVALID_REQUEST` because `max_tokens` no longer fits. From 0.1.3 the adapter projects the next prompt from the last usage sample and, when remaining context cannot hold the requested completion, throws `CONTEXT_WINDOW_EXCEEDED` so harness overflow compaction can retry. Compaction / title calls still go through, with `max_tokens` clamped to the remainder.
+In `0.6.0-dev`, a live `/models` context window is treated as the service's standard tier and is no longer silently replaced by a larger static fallback. A per-model explicit opt-in is available with `contextTier: "long"` plus `longContextWindow` (and optional `standardContextWindow`); without it, the conservative listing window is used. No subscription-proxy long-context or native compaction endpoint is assumed.
+
+Long SuperGrok chats can fill the selected window and then 400 with a generic `INVALID_REQUEST` because `max_tokens` no longer fits. From 0.1.3 the adapter projects the next prompt from the last usage sample and, when remaining context cannot hold the requested completion, throws `CONTEXT_WINDOW_EXCEEDED` so harness overflow compaction can retry. From `0.6.0-dev` this also uses the current request estimate when no reliable sample exists yet (including a conservative local image estimate), and samples are scoped by session, account fingerprint, model, backend and context tier with a bounded 30-minute TTL and explicit clear. Compaction / title calls still go through, with `max_tokens` clamped to the remainder, and do not overwrite the formal sample. Tool results must pair one-to-one with their original `call_id`, and replies already partially emitted are never refreshed or replayed.
 
 ## 401 / expiry
 

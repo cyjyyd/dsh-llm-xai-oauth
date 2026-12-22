@@ -773,15 +773,15 @@ test('an unconfigured volatile model field keeps the declared long context', () 
   assert.equal(options.defaultContextWindow, 500_000)
 })
 
-test('the subscription standard window does not shrink the declared long context', () => {
+test('the subscription standard window is not silently upgraded to a larger fallback', () => {
   // cli-chat-proxy reports grok-4.7 context_window as the 256K standard tier.
-  // The route still serves the 500K long context, so the smaller listing must
-  // not become the window the session meter displays.
+  // A larger fallback/long window is only active with an explicit long tier.
   const merged = mergeXaiCatalog(
     [{ id: 'grok-4.7', contextWindow: 500_000, maxTokens: 64_000 }],
     [{ id: 'grok-4.7', contextWindow: 256_000, maxTokens: 500_000 }],
   )
-  assert.equal(merged[0]?.contextWindow, 500_000)
+  assert.equal(merged[0]?.contextWindow, 256_000)
+  assert.equal(merged[0]?.standardContextWindow, 256_000)
   assert.equal(merged[0]?.maxTokens, 64_000)
 })
 
