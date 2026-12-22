@@ -42,10 +42,10 @@ Swap `headless` for `web` or `tui`. **Updates must use `@latest`.** A bare
 ## Setup in five minutes
 
 You need Node.js ≥ 22.19 on the 0.2.x line; DSH `0.3.0` requires Node.js `^24.22.3 || >=26.13.1`. Install the DeepSeek Harness CLI (`npm i -g @deepseek-ai/dsh`).
-Supported on `0.2.1-rc.2` through `0.2.1-rc.5`, on `0.2.2-rc.1`, `0.2.2-rc.3` and `0.2.2-rc.5`, and on `0.3.0-rc.1` and `0.3.0-rc.3` — the 0.2.2 line is what the
+Supported on `0.2.1-rc.2` through `0.2.1-rc.5`, on `0.2.2-rc.1`, `0.2.2-rc.3` and `0.2.2-rc.5`, and on `0.3.0-rc.1`, `0.3.0-rc.3` and `0.3.0-rc.4` — the 0.2.2 line is what the
 Windows and macOS desktop builds shipped before 0.3.0. dsh `0.2.0` and every `0.1.x` release have been dropped: their settings API and message shapes are gone upstream.
 Prereleases of a supported line that were never verified are rejected. See the
-[compatibility audit](https://github.com/cyjyyd/dsh-llm-xai-oauth/blob/main/docs/compatibility-audit-0.2.2-rc.1.md), the 0.5.0 release notes for the `0.3.0-rc.1` validation, and the 0.5.1 release notes for the `0.3.0-rc.3` validation.
+[compatibility audit](https://github.com/cyjyyd/dsh-llm-xai-oauth/blob/main/docs/compatibility-audit-0.2.2-rc.1.md), the 0.5.0 release notes for the `0.3.0-rc.1` validation, the 0.5.1 release notes for the `0.3.0-rc.3` validation, and the 0.6.0 candidate release notes for the `0.3.0-rc.4` validation.
 
 ### 1. Add the plugin to a profile
 
@@ -204,6 +204,8 @@ agent-default-model:
 ```
 
 Or pass `--provider` / `--model`, or use `/model` in the TUI. At startup the plugin calls `GET {baseURL}/models` with the current token; `/model` prefers that live catalog (currently `grok-4.7` with xhigh, `grok-4.5` up to high). The static fallback still lists `grok-4.3`.
+
+In the `0.6.0-dev` candidate, the adapter follows each model's live `api_backend`: `responses` selects `POST /v1/responses` and replays encrypted reasoning, function calls, and tool results across turns; `chat_completions` or an absent/unknown value keeps the existing `POST /v1/chat/completions` path. This Responses path is experimental: it has local synthetic replay evidence only, not live Grok or subscription-proxy validation, and it is not the default for unknown models.
 
 | Model | Context | Output cap | Reasoning efforts |
 | --- | --- | --- | --- |

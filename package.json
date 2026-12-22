@@ -1,6 +1,6 @@
 {
   "name": "dsh-llm-xai-oauth",
-  "version": "0.5.1",
+  "version": "0.6.0-dev.0",
   "description": "Use a SuperGrok / X Premium subscription inside DeepSeek Harness. Sign in from the Desktop or Web Models page, see remaining credit under the composer, and keep working without an xAI API key.",
   "keywords": [
     "deepseek-harness",
@@ -66,7 +66,8 @@
         "0.2.2-rc.3": "compatible",
         "0.2.2-rc.5": "compatible",
         "0.3.0-rc.1": "compatible",
-        "0.3.0-rc.3": "compatible"
+        "0.3.0-rc.3": "compatible",
+        "0.3.0-rc.4": "compatible"
       },
       "profiles": [
         "tui",

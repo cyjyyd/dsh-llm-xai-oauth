@@ -1,0 +1,128 @@
+# Release notes — 0.6.0-dev.0 integration candidate (0.6 line)
+
+Status: development candidate on `dev/oauth-0.6.0-integration`, based on the
+published `v0.5.1` implementation (`ab701546852b800c882e56ba6cc78643e8593a2e`)
+with the MITNC-1.0 license/docs changes from `origin/main`
+`28ce6a65879a9b150fe637bb6db2587933536775` and the reviewed 0.6.0 Responses
+candidate (`476ca58`, fixture from `474cd9d`). The package version is
+`0.6.0-dev.0`. It is not published to npm, not tagged, and not merged; the
+draft PR is **DO NOT MERGE**. This line remains separate from the 0.5.x
+release line.
+
+## What this candidate is
+
+- **v0.5.1 remains the code body.** Login and credential lifecycle, concurrent
+  refresh, account state and quota handling, live model catalog, CLI/daemon,
+  the Grok workspace request-header fix, and the existing 0.2.x/0.3.0-rc.1/
+  rc.3 compatibility behavior are preserved unchanged. The account and OAuth
+  implementations were not modified by the integration.
+- **MITNC-1.0 license/docs integrated from main.** `LICENSE` is the exact
+  upstream MITNC-1.0 text; `package.json` and `package-lock.json` declare
+  `SEE LICENSE IN LICENSE`; the English README license section follows main,
+  with a matching summary added to `README.zh.md` so the bilingual docs do not
+  contradict each other. Previously granted MIT licenses and third-party terms
+  are unchanged.
+- **Experimental Responses route absorbed from the reviewed 0.6.0 candidate.**
+  A live model catalog entry with `api_backend: "responses"` (or configured
+  `apiBackend: "responses"`) selects `POST /v1/responses`; absent, unknown, or
+  `chat_completions` values keep `POST /v1/chat/completions`. The Responses
+  serializer sends `store: false`, `include: ["reasoning.encrypted_content"]`,
+  flat function tools, and `reasoning: { effort, summary: "concise" }`. The
+  stream translator handles reasoning/text/function-call events, terminal
+  `response.completed`/`response.incomplete`/`response.failed`, usage mapping,
+  and replay metadata aligned to emitted blocks. Follow-up turns replay the raw
+  reasoning/function-call items from the Host `ReplayEnvelope` and send
+  `function_call_output` keyed by `call_id`.
+- **No default protocol switch.** The static catalog does not declare
+  `apiBackend`, so an ordinary install keeps Chat Completions. The old local
+  candidate was only validated against a local synthetic mock, not live Grok;
+  this candidate keeps that experimental status. The old reverse-engineered
+  reference was not carried forward; the fixture now cites only the official
+  documentation URLs as references.
+- **O1 offline synthesis tests added.** `tests/o1-synthesis.test.mjs` pins the
+  Chat Completions baseline and Responses route wire/stream/tool/usage/auth/
+  abort/error behavior, and records that rc.4's `projectToolUpdates()` strips
+  developer tool-change messages for routes without `toolUpdate` (which this
+  adapter does not declare).
+- **Excluded from absorption:** `e5f370e`'s header-ordering fix is already in
+  v0.5.1 (`8b7493d`/`8c1626d`), so it was not duplicated. The old worktree's
+  untracked `.dispatch/`, `.dsh/`, `.home/`, `.tmp/` trees were preserved
+  read-only and not merged. The old `824126a`/`e9d6e70` docs were re-authored
+  for this integrated base instead of copied, because they described an older
+  baseline/version and included the reverse-engineered reference.
+
+## DSH 0.3.0-rc.4 compatibility
+
+- Official upstream identity verified read-only:
+  `deepseek-ai/deepseek-harness` tag `dsh-v0.3.0-rc.4` peels to
+  `22a53e17f6b4c38096bfa655da76c46f2f9887b3`; npm
+  `@deepseek-ai/dsh@0.3.0-rc.4` has integrity
+  `sha512-oFCpk2UMNSwwVECCq7HIbOD7zwg7z9CXkaDKXhUd00AdsE7fG6WFd4P32AN+qmO+uwvloK5QqHMReu1823p37Q==`
+  and Host engine `node: "^24.22.3 || >=26.13.1"` (workspace Node
+  `v24.24.0` satisfies it).
+- The existing `dsh` range
+  `>=0.2.1-rc.2 <0.2.2-0 || >=0.2.2-rc.1 <0.2.3-0 || >=0.3.0-rc.1 <0.3.1-0`
+  and all five `@deepseek-ai/dsh-*` peer ranges already admit
+  `0.3.0-rc.4`; the 0.2.x, rc.1, and rc.3 declarations are preserved.
+  `dshReleases` now adds `"0.3.0-rc.4": "compatible"`.
+- rc.4 family metadata observed: `@deepseek-ai/cordis` 4.2.1; the five dsh
+  peers are `0.3.0-rc.4`; they peer on `@deepseek-ai/cordis ~4.2.1` and on
+  same-version `dsh-error`/`dsh-brand`/`dsh-session`/`schemastery` packages.
+  Our `@deepseek-ai/cordis` peer `^4.0.1` admits 4.2.1.
+- The rc.4 `evaluatePluginCompatibility` gate was run directly on this
+  candidate manifest with no exemptions: `0.2.1-rc.2`, `0.2.2-rc.5`,
+  `0.3.0-rc.1`, `0.3.0-rc.3`, `0.3.0-rc.4`, and `0.3.0` were admitted;
+  `0.3.1-rc.1` was rejected with `exempted: false`.
+- **Installed-host smoke on exact rc.4.** The exact `@deepseek-ai/dsh@0.3.0-rc.4`
+  CLI was installed into an isolated workspace `.tmp/rc4-tree` (Node
+  `v24.24.0`; npm reported four unapproved dependency install scripts, which
+  were not forced or exempted). The packed candidate tarball was installed
+  with `dsh plugin --profile tui add file:<tgz>` and
+  `dsh plugin --profile headless add file:<tgz>` (exit 0 each; pnpm emitted
+  only its generic missing-peer warnings because host packages are provided
+  by the DSH runtime). Both profiles report installed version
+  `0.6.0-dev.0`, `version-exemptions` `{}`, and `--dump-config` includes
+  `# == dsh-llm-xai-oauth` / `- id: llm-xai-oauth`.
+  - `tui`: base-backed custom profile (this rc.4 does not ship a TUI app
+    bundle); it ran until the 12 s timeout (rc 124), with empty stdout/stderr,
+    and the local loopback mock received `GET /v1/billing?format=credits`,
+    `GET /v1/user?include=subscription`, and `GET /v1/models`.
+  - `headless`: with the isolated test `DSH_HOME`'s `settings.yaml` selecting
+    `xai`/`grok-4.7`/`high`, the first run imported that settings file into
+    the isolated profile and (before import applied) exited 1 with
+    `MISSING_CREDENTIAL` for the default `deepseek-official` route; the second
+    run exited 0 with stdout `OK` and empty stderr. The loopback mock received
+    the three account/catalog GETs plus two `POST /v1/chat/completions` calls
+    (the main turn with tools and `reasoning_effort: "high"`, and a
+    session-title call), all to `127.0.0.1` with the synthetic token.
+- DevDependencies and CI still pin `@deepseek-ai/dsh-*@0.3.0-rc.1`; the full
+  suite is the rc.1 library suite, while rc.4 evidence is the exact installed
+  host gate/profile/loopback smoke above. No rc.4 CI matrix was added.
+- Not run: real xAI/Grok inference, real OAuth login/refresh, native Desktop,
+  Web UI, or live subscription-proxy validation.
+
+## Verification
+
+- `npm run typecheck` — pass.
+- `npm test` (build + Node suite, Node `v24.24.0`) — 196 tests, 196 pass,
+  0 fail, 0 skipped. The suite includes the existing 0.5.1 tests plus the
+  reviewed Responses tests, the two-turn Chat/Responses fixture replays, and
+  the O1 offline synthesis tests.
+- Packed candidate metadata (final hash is recorded in the delivery report so
+  the file cannot claim a hash of itself): tarball version `0.6.0-dev.0`,
+  75 files, `license: "SEE LICENSE IN LICENSE"`, and `dshReleases` including
+  `0.3.0-rc.4`. The packaged `LICENSE` is the MITNC-1.0 text and the two READMEs
+  carry the candidate's support and Responses notes.
+- The local mocks are loopback HTTP servers in the workspace. They are not
+  native Grok, not a subscription proxy, and not a live tool-loop benchmark.
+  See [tool-loop-benchmark-0.6.0.md](tool-loop-benchmark-0.6.0.md) for the
+  O1 comparison and remaining live-proxy stop point.
+
+## Next-order focus
+
+O2 (Responses reliable tool-chain contract) and O4 (context budget/cache
+scoping) are planned separately in the OAUTH-060-O0-O1-INTEGRATION report.
+This integration does not claim those issues are fixed. In particular, the
+existing `sessionBudgetKey` collision for calls without a session id and the
+256K-standard/500K-long tier merge remain identified O4 work, not changes
+made here. Real Grok/Grok Build comparison requires separate Owner approval.
