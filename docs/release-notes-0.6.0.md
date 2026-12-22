@@ -120,20 +120,27 @@ release line.
   by the DSH runtime). Both profiles report installed version
   `0.6.0-dev.0`, `version-exemptions` `{}`, and `--dump-config` includes
   `# == dsh-llm-xai-oauth` / `- id: llm-xai-oauth`.
-  - `tui`: base-backed custom profile (this rc.4 does not ship a TUI app
-    bundle); the bounded boot smoke was stopped by its timeout (rc 124) with
-    empty stdout/stderr and the local loopback mock received
-    `GET /v1/billing?format=credits`,
-    `GET /v1/user?include=subscription`, and `GET /v1/models`. This is a
-    bounded profile/plugin load smoke, **not an interactive TUI pass**.
-  - `headless`: with the isolated test `DSH_HOME`'s `settings.yaml` selecting
-    `xai`/`grok-4.7`/`high`, the first run imported that settings file into
-    the isolated profile and (before import applied) exited 1 with
-    `MISSING_CREDENTIAL` for the default `deepseek-official` route; the second
-    run exited 0 with stdout `OK` and empty stderr. The loopback mock received
-    the three account/catalog GETs plus two `POST /v1/chat/completions` calls
-    (the main turn with tools and `reasoning_effort: "high"`, and a
-    session-title call), all to `127.0.0.1` with the synthetic token.
+  - `tui`: rc.4 ships no TUI app template (`PROFILE_TEMPLATES` lists only
+    `acp`, `web`, `headless`, `sdk`, `sdk-preset`, `sdk-minimal`, `cua-mcp`)
+    and its installed packages contain no terminal UI app; installing the
+    plugin therefore produces a base-backed custom profile. A PTY harness
+    booted `dsh --profile tui` against the loopback mock, sent a read-only
+    synthetic prompt, and captured the raw transcript/exit: no rendered UI or
+    prompt appeared, the 51-byte transcript was only the line-discipline echo
+    of the sent input plus `^C`, no model `POST` was made, and the process
+    stayed idle until the 12s timeout/SIGINT (`exitCode: 130`). A separate
+    non-PTY bounded boot timed out at rc 124 with empty stdout/stderr. This
+    rc.4 interactive TUI check is **BLOCKED/NOT_VERIFIED**, not a TUI pass:
+    the external `dsh-ssh-tui` 0.9.2 package declares no `0.3.0-rc.4`
+    compatibility and was not forced or exempted.
+  - `headless`: with an explicit isolated profile `cordis.patch.yml`
+    selecting `xai`/`grok-4.7`/`high` (avoiding the earlier settings-import
+    timing failure; those two original first-attempt failure logs remain
+    preserved), the first run exited 0 with stdout `REVIEWFIX_MOCK_OK` and
+    empty stderr. The loopback mock received the three account/catalog GETs
+    plus two `POST /v1/chat/completions` calls (the main turn with tools and
+    `reasoning_effort: "high"`, and a session-title call), all to
+    `127.0.0.1` with the synthetic token.
 - DevDependencies and CI still pin `@deepseek-ai/dsh-*@0.3.0-rc.1`; the full
   suite is the rc.1 library suite, while rc.4 evidence is the exact installed
   host gate/profile/loopback smoke above. No rc.4 CI matrix was added.
@@ -143,11 +150,13 @@ release line.
 ## Verification
 
 - `npm run typecheck` — pass.
-- `npm test` (build + Node suite, Node `v24.24.0`) — 231 tests, 231 pass,
+- `npm test` (build + Node suite, Node `v24.24.0`) — 238 tests, 238 pass,
   0 fail, 0 skipped. The suite includes the existing 0.5.1 tests plus the
   reviewed Responses tests, the two/three-turn Chat/Responses fixture replays,
   the O1 offline synthesis tests, and the O2/O4 RED-first reliability and
-  budget tests.
+  budget tests, including the review-fix counterexamples (duplicate
+  `call_id`, mid-stream catalog/tier scope switches, pre-output 403
+  re-snapshot and conservative unknown-window fallback).
 - Packed candidate metadata (final hash is recorded in the delivery report so
   the file cannot claim a hash of itself): tarball version `0.6.0-dev.0`,
   75 files, `license: "SEE LICENSE IN LICENSE"`, and `dshReleases` including
@@ -162,8 +171,11 @@ release line.
 
 O2 (Responses reliable tool-chain contract) and O4 (context budget/cache/
 compaction boundaries) were completed offline in
-`OAUTH-060-O2-O4-OFFLINE-01`; all evidence remains local loopback mock
-traffic, not native Grok, Grok Build or subscription-proxy validation.
+`OAUTH-060-O2-O4-OFFLINE-01` and its review-fix pass
+`OAUTH-060-O2-O4-OFFLINE-01-REVIEW-FIX`; the rc.4 interactive TUI check
+remains blocked by the missing rc.4 TUI app bundle. All evidence remains
+local loopback mock traffic, not native Grok, Grok Build or
+subscription-proxy validation.
 Unverified live items: `/models` `api_backend` values and actual
 standard/long tier entitlement, real parallel/fragmented/encrypted reasoning
 replay and unknown-item behavior, provider-side streaming error/auth/usage
