@@ -1,0 +1,2 @@
+Second fixture file for the readonly repository check.
+NOTE_MARKER = copper-heron-17

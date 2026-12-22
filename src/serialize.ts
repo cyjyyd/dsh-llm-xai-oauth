@@ -1,6 +1,17 @@
 import { contentHasImage, LlmError } from '@deepseek-ai/dsh-llm'
 import type { ContentBlock, GenerateOptions } from '@deepseek-ai/dsh-llm'
-import type { WireContentPart, WireMessage, WireRequest, WireTool } from './types.js'
+import type {
+  ResponsesReplayBlock,
+  ResponsesReplayState,
+  WireContentPart,
+  WireMessage,
+  WireRequest,
+  WireResponsesContentPart,
+  WireResponsesInputItem,
+  WireResponsesRequest,
+  WireResponsesTool,
+  WireTool,
+} from './types.js'
 
 /**
  * One model-visible message, read structurally so the same build serves both
@@ -19,6 +30,7 @@ interface RequestMessage {
   content: readonly ContentBlock[]
   toolCallId?: string
   isError?: boolean
+  source?: unknown
 }
 
 export type ImageDataByAttachmentId = ReadonlyMap<string, string>
@@ -81,10 +93,14 @@ function contentParts(blocks: readonly ContentBlock[], images: ImageDataByAttach
   return parts
 }
 
-function assertRoleTextOnly(role: 'system' | 'assistant', blocks: readonly ContentBlock[]): void {
+function assertRoleTextOnly(
+  role: 'system' | 'assistant',
+  blocks: readonly ContentBlock[],
+  adapter = 'chat-completions',
+): void {
   if (contentHasImage(blocks)) {
     throw new LlmError(
-      `The xAI chat-completions adapter cannot represent an image in a ${role} message.`,
+      `The xAI ${adapter} adapter cannot represent an image in a ${role} message.`,
       'UNSUPPORTED_CONTENT',
     )
   }
@@ -198,6 +214,242 @@ export function serializeMessages(
     }
   }
   return wire
+}
+
+
+function responsesContentParts(
+  blocks: readonly ContentBlock[],
+  images: ImageDataByAttachmentId,
+): WireResponsesContentPart[] {
+  const parts: WireResponsesContentPart[] = []
+  for (const block of blocks) {
+    if (block.type === 'text') {
+      if (block.text.length > 0) parts.push({ type: 'input_text', text: block.text })
+    } else if (block.type === 'image') {
+      if ((block as { offloaded?: unknown }).offloaded === true) continue
+      const base64 = images.get(block.attachment.attachmentId)
+      if (base64 === undefined) {
+        throw new LlmError(
+          `xAI image serialization has no bytes for attachment "${block.attachment.attachmentId}"`,
+          'UNSUPPORTED_CONTENT',
+        )
+      }
+      parts.push({
+        type: 'input_image',
+        image_url: imageDataUrl(block.attachment.mediaType, base64),
+      })
+    } else {
+      const legacy = legacyToolResult(block)
+      if (legacy !== undefined) parts.push(...responsesContentParts(legacy.content, images))
+    }
+  }
+  return parts
+}
+
+function responsesMessageContent(
+  blocks: readonly ContentBlock[],
+  images: ImageDataByAttachmentId,
+): string | WireResponsesContentPart[] {
+  return contentHasImage(blocks)
+    ? responsesContentParts(blocks, images)
+    : visibleText(blocks)
+}
+
+function responsesToolOutput(
+  content: readonly ContentBlock[],
+  images: ImageDataByAttachmentId,
+): string | WireResponsesContentPart[] {
+  if (!contentHasImage(content)) return flattenText(content) || '(no output)'
+  const parts = responsesContentParts(content, images)
+  return parts.length > 0 ? parts : '(no output)'
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+}
+
+function readReplayState(message: RequestMessage): ResponsesReplayState | undefined {
+  const source = isRecord(message.source) ? message.source : undefined
+  const state = source?.replayState
+  if (!isRecord(state)) return undefined
+  if (state.protocol !== 'responses') return undefined
+  const response = state.response
+  if (!isRecord(response)) return undefined
+  const blocks = Array.isArray(state.blocks)
+    ? state.blocks.filter((block): block is ResponsesReplayBlock => isRecord(block) && typeof block.kind === 'string')
+    : []
+  if (blocks.length !== message.content.length) return undefined
+  return {
+    protocol: 'responses',
+    response: {
+      ...typeof response.id === 'string' ? { id: response.id } : {},
+      ...typeof response.model === 'string' ? { model: response.model } : {},
+      ...typeof response.status === 'string' ? { status: response.status } : {},
+    },
+    blocks,
+  }
+}
+
+/** Replay raw Responses output items unchanged except for output-only status. */
+function replayItem(value: unknown): Record<string, unknown> | undefined {
+  if (!isRecord(value)) return undefined
+  const copy = { ...value }
+  delete copy.status
+  if (copy.type === 'reasoning' && Array.isArray(copy.content)) {
+    copy.content = copy.content.map((part) => {
+      if (isRecord(part) && typeof part.type !== 'string') return { type: 'reasoning_text', ...part }
+      return part
+    })
+  }
+  return copy
+}
+
+function pushReplayItems(target: WireResponsesInputItem[], items: unknown): void {
+  if (!Array.isArray(items)) return
+  for (const raw of items) {
+    const item = replayItem(raw)
+    if (item !== undefined) target.push(item)
+  }
+}
+
+function responsesAssistantItems(
+  message: RequestMessage,
+  replay: ResponsesReplayState | undefined,
+): WireResponsesInputItem[] {
+  assertRoleTextOnly('assistant', message.content, 'responses')
+  const items: WireResponsesInputItem[] = []
+  const blocks = replay?.blocks
+  message.content.forEach((block, position) => {
+    const meta = blocks?.[position]
+    if (meta !== undefined) pushReplayItems(items, meta.before)
+    if (block.type === 'reasoning') {
+      if (meta?.kind === 'reasoning') pushReplayItems(items, meta.items)
+      return
+    }
+    if (block.type === 'text') {
+      if (block.text.length === 0) return
+      items.push({
+        type: 'message',
+        role: 'assistant',
+        content: [{ type: 'output_text', text: block.text }],
+      })
+      return
+    }
+    if (block.type === 'tool-call') {
+      const raw = meta?.kind === 'tool-call' ? replayItem(meta.item) : undefined
+      if (
+        raw !== undefined
+        && raw.type === 'function_call'
+        && raw.call_id === block.id
+        && raw.name === block.name
+        && raw.arguments === block.arguments
+      ) {
+        items.push(raw as WireResponsesInputItem)
+      } else {
+        items.push({
+          type: 'function_call',
+          call_id: block.id,
+          name: block.name,
+          arguments: block.arguments,
+        })
+      }
+    }
+  })
+  return items
+}
+
+function serializeResponsesInput(
+  messages: readonly RequestMessage[],
+  images: ImageDataByAttachmentId = new Map(),
+): WireResponsesInputItem[] {
+  const input: WireResponsesInputItem[] = []
+  for (const message of messages) {
+    if (message.role === 'developer') continue
+    if (message.role === 'system') {
+      assertRoleTextOnly('system', message.content, 'responses')
+      input.push({ type: 'message', role: 'system', content: flattenText(message.content) })
+      continue
+    }
+    if (message.role === 'assistant') {
+      input.push(...responsesAssistantItems(message, readReplayState(message)))
+      continue
+    }
+    if (message.role === 'tool') {
+      const toolCallId = message.toolCallId
+      if (toolCallId === undefined || toolCallId.length === 0) {
+        throw new LlmError('xAI tool result is missing its tool call id', 'INVALID_REQUEST')
+      }
+      input.push({
+        type: 'function_call_output',
+        call_id: toolCallId,
+        output: responsesToolOutput(message.content, images),
+      })
+      continue
+    }
+    const legacyResults = message.content.flatMap((block) => {
+      const legacy = legacyToolResult(block)
+      return legacy === undefined ? [] : [legacy]
+    })
+    const regular = message.content.filter(block => legacyToolResult(block) === undefined)
+    if (regular.length > 0 || legacyResults.length === 0) {
+      input.push({
+        type: 'message',
+        role: 'user',
+        content: responsesMessageContent(regular, images),
+      })
+    }
+    for (const result of legacyResults) {
+      input.push({
+        type: 'function_call_output',
+        call_id: result.toolCallId,
+        output: responsesToolOutput(result.content, images),
+      })
+    }
+  }
+  return input
+}
+
+/**
+ * Translate harness messages onto the OpenAI Responses-compatible wire shape.
+ * Assistant turns replay the response output items retained by the Host's
+ * ReplayEnvelope, including encrypted reasoning, while tool results become
+ * `function_call_output` items keyed by the same `call_id`.
+ */
+export function serializeResponsesRequest(
+  options: GenerateOptions,
+  defaults: RequestDefaults = {},
+  images: ImageDataByAttachmentId = new Map(),
+): WireResponsesRequest {
+  const input: WireResponsesInputItem[] = []
+  if (options.system !== undefined) {
+    input.push({ type: 'message', role: 'system', content: options.system })
+  }
+  input.push(...serializeResponsesInput(options.messages, images))
+  const tools: WireResponsesTool[] | undefined = options.tools?.map(tool => ({
+    type: 'function',
+    name: tool.name,
+    description: tool.description,
+    parameters: tool.parameters,
+  }))
+  const effort = options.purpose === 'session-title'
+    ? 'off'
+    : options.reasoningEffort === undefined
+      ? defaults.reasoningEffort
+      : reasoningEffort(String(options.reasoningEffort))
+  return {
+    model: options.model,
+    input,
+    stream: true,
+    store: false,
+    include: ['reasoning.encrypted_content'],
+    ...effort !== undefined && effort !== 'off'
+      ? { reasoning: { effort, summary: 'concise' as const } }
+      : {},
+    ...tools !== undefined && tools.length > 0 ? { tools } : {},
+    ...options.temperature !== undefined ? { temperature: options.temperature } : {},
+    ...options.maxTokens === undefined ? {} : { max_output_tokens: options.maxTokens },
+    ...options.stop !== undefined ? { stop: options.stop } : {},
+  }
 }
 
 export function serializeRequest(

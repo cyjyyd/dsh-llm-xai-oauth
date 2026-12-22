@@ -196,6 +196,7 @@ const catalogModel = z.object({
   maxTokens: z.number().step(1).min(1),
   inputModalities: z.array(z.union(['text', 'image'])),
   reasoningEfforts: z.array(z.union(['off', 'low', 'medium', 'high', 'xhigh'])),
+  apiBackend: z.union(['responses', 'chat_completions']),
 })
 
 /**
@@ -247,6 +248,7 @@ function resolveModels(models: readonly XaiCatalogModel[] | undefined): XaiCatal
       ...model.reasoningEfforts === undefined || model.reasoningEfforts.length === 0
         ? {}
         : { reasoningEfforts: [...model.reasoningEfforts] },
+      ...model.apiBackend === undefined ? {} : { apiBackend: model.apiBackend },
     }
   })
 }

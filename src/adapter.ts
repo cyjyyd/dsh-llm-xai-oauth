@@ -28,11 +28,11 @@ import type {
 import type { AttachmentStore, ImageAttachmentRef } from '@deepseek-ai/dsh-attachment'
 import { idleWatchdog, timeoutOf } from '@deepseek-ai/dsh-timeout'
 import { ProxyAgent, fetch as undiciFetch } from 'undici'
-import { serializeRequest } from './serialize.js'
+import { serializeRequest, serializeResponsesRequest } from './serialize.js'
 import type { ImageDataByAttachmentId, RequestDefaults, XaiReasoningEffort } from './serialize.js'
 import { parseSse } from './sse.js'
-import { translate } from './translate.js'
-import type { WireError } from './types.js'
+import { translate, translateResponses } from './translate.js'
+import type { WireError, XaiApiBackend } from './types.js'
 import { grokClientHeaders, proxyDispatcher } from './oauth.js'
 import {
   estimateRequestTokens,
@@ -51,6 +51,8 @@ export interface XaiCatalogModel {
   inputModalities?: ModelModality[]
   reasoningEfforts?: XaiReasoningEffort[]
   defaultEffort?: XaiReasoningEffort
+  /** Wire protocol reported by the live catalog (`api_backend`) or configured. */
+  apiBackend?: XaiApiBackend
 }
 
 export interface XaiConnectionOptions {
@@ -108,6 +110,16 @@ function asEffort(value: unknown): XaiReasoningEffort | undefined {
     : undefined
 }
 
+function asApiBackend(value: unknown): XaiApiBackend | undefined {
+  if (typeof value !== 'string') return undefined
+  const normalized = value.trim().toLowerCase()
+  if (normalized === 'responses') return 'responses'
+  if (normalized === 'chat_completions' || normalized === 'chat-completions' || normalized === 'chat') {
+    return 'chat_completions'
+  }
+  return undefined
+}
+
 function largerWindow(declared: number | undefined, listed: number | undefined): number | undefined {
   if (declared === undefined) return listed
   if (listed === undefined) return declared
@@ -154,6 +166,7 @@ export function catalogModelFromListing(value: unknown): XaiCatalogModel | undef
   const defaultEffort = listedDefault
     ?? asEffort(record.reasoning_effort)
     ?? (efforts.includes('high') ? 'high' : efforts.find(effort => effort !== 'off'))
+  const apiBackend = asApiBackend(record.api_backend) ?? asApiBackend(record.apiBackend)
   return {
     id,
     ...stringField(record.name) === undefined ? {} : { name: stringField(record.name) },
@@ -165,6 +178,7 @@ export function catalogModelFromListing(value: unknown): XaiCatalogModel | undef
     inputModalities: ['text', 'image'],
     ...efforts.length === 0 ? {} : { reasoningEfforts: efforts },
     ...defaultEffort === undefined ? {} : { defaultEffort },
+    ...apiBackend === undefined ? {} : { apiBackend },
   }
 }
 
@@ -305,6 +319,10 @@ function contextWindowFor(
   model: string,
 ): number {
   return catalog.find(entry => entry.id === model)?.contextWindow ?? connection.defaultContextWindow
+}
+
+function apiBackendFor(catalog: readonly XaiCatalogModel[], model: string): XaiApiBackend {
+  return catalog.find(entry => entry.id === model)?.apiBackend ?? 'chat_completions'
 }
 
 function sessionBudgetKey(options: GenerateOptions): string {
@@ -544,13 +562,13 @@ export class XaiAdapter extends LlmAdapter {
         options.maxTokens ?? connection.maxTokens,
       )
     }
-    const body = serializeRequest(
-      budget.maxTokens === undefined
-        ? options
-        : { ...options, maxTokens: budget.maxTokens },
-      connection.defaults,
-      images,
-    )
+    const backend = apiBackendFor(this.catalog(), options.model)
+    const wireOptions = budget.maxTokens === undefined
+      ? options
+      : { ...options, maxTokens: budget.maxTokens }
+    const body = backend === 'responses'
+      ? serializeResponsesRequest(wireOptions, connection.defaults, images)
+      : serializeRequest(wireOptions, connection.defaults, images)
     const payload = JSON.stringify(body)
     const headers: Record<string, string> = {
       authorization: `Bearer ${accessToken}`,
@@ -568,7 +586,7 @@ export class XaiAdapter extends LlmAdapter {
     const dispatcher = proxyDispatcher()
     let response: Response
     try {
-      response = await undiciFetch(`${connection.baseURL}/chat/completions`, {
+      response = await undiciFetch(`${connection.baseURL}/${backend === 'responses' ? 'responses' : 'chat/completions'}`, {
         method: 'POST',
         headers,
         body: payload,
@@ -600,7 +618,13 @@ export class XaiAdapter extends LlmAdapter {
       })
     }
     if (!response.body) throw new LlmError('xAI API returned no response body', 'EMPTY_RESPONSE')
-    for await (const chunk of translate(parseSse(response.body, onComment))) {
+    const payloads = parseSse(
+      response.body,
+      onComment,
+      backend === 'responses' ? { requireDone: false } : undefined,
+    )
+    const chunks = backend === 'responses' ? translateResponses(payloads) : translate(payloads)
+    for await (const chunk of chunks) {
       if (chunk.type === 'usage') {
         if (options.purpose !== 'compaction' && options.purpose !== 'session-title') {
           this.lastPrompt.set(key, {

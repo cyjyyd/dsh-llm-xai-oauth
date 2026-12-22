@@ -15,3 +15,9 @@ process.env.USERPROFILE = home
 process.env.HOME = home
 process.env.DSH_HOME = home
 process.env.XDG_CONFIG_HOME = join(home, '.config')
+// Local mock HTTP servers must not be routed through an operator proxy from
+// the outer shell; some cases clear these themselves, but not all of them.
+for (const key of [
+  'HTTP_PROXY', 'HTTPS_PROXY', 'http_proxy', 'https_proxy',
+  'ALL_PROXY', 'all_proxy', 'NODE_USE_ENV_PROXY',
+]) delete process.env[key]
