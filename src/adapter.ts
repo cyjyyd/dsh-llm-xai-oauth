@@ -3,6 +3,7 @@
  * resolve once per request, matching dsh-llm-deepseek so configuration and
  * token refresh reach the next call without a restart.
  */
+import { createHash } from 'node:crypto'
 import {
   attributionHeaders,
   contentHasImage,
@@ -28,11 +29,11 @@ import type {
 import type { AttachmentStore, ImageAttachmentRef } from '@deepseek-ai/dsh-attachment'
 import { idleWatchdog, timeoutOf } from '@deepseek-ai/dsh-timeout'
 import { ProxyAgent, fetch as undiciFetch } from 'undici'
-import { serializeRequest } from './serialize.js'
+import { serializeRequest, serializeResponsesRequest } from './serialize.js'
 import type { ImageDataByAttachmentId, RequestDefaults, XaiReasoningEffort } from './serialize.js'
 import { parseSse } from './sse.js'
-import { translate } from './translate.js'
-import type { WireError } from './types.js'
+import { translate, translateResponses } from './translate.js'
+import type { WireError, XaiApiBackend } from './types.js'
 import { grokClientHeaders, proxyDispatcher } from './oauth.js'
 import {
   estimateRequestTokens,
@@ -47,10 +48,18 @@ export interface XaiCatalogModel {
   name?: string
   description?: string
   contextWindow?: number
+  /** Standard-tier window advertised by the service when known. */
+  standardContextWindow?: number
+  /** Explicit long-tier window; only active when contextTier is "long". */
+  longContextWindow?: number
+  /** Explicit tier selection; defaults to the conservative standard tier. */
+  contextTier?: 'standard' | 'long'
   maxTokens?: number
   inputModalities?: ModelModality[]
   reasoningEfforts?: XaiReasoningEffort[]
   defaultEffort?: XaiReasoningEffort
+  /** Wire protocol reported by the live catalog (`api_backend`) or configured. */
+  apiBackend?: XaiApiBackend
 }
 
 export interface XaiConnectionOptions {
@@ -69,15 +78,25 @@ export interface XaiAdapterOptions {
   options: () => XaiConnectionOptions
   resolveAccessToken: (connection: XaiConnectionOptions) => Promise<string>
   /** Called after HTTP 401/403 so the next attempt can use a fresh token. */
-  refreshAccessToken?: (connection: XaiConnectionOptions) => Promise<string>
+  refreshAccessToken?: (connection: XaiConnectionOptions, rejectedAccessToken?: string) => Promise<string>
   resolveAttachments?: () => AttachmentStore | undefined
   /** Live SuperGrok catalog; when present it outranks the static fallback. */
   liveCatalog?: () => readonly XaiCatalogModel[] | undefined
+  /** Clock seam for bounded prompt-sample TTL tests (defaults to Date.now). */
+  now?: () => number
 }
 
 export const DEFAULT_STREAM_IDLE_TIMEOUT_MS = 300_000
-export const DEFAULT_CONTEXT_WINDOW = 500_000
+/**
+ * Conservative known standard upper bound, not a measured capability claim for
+ * an unknown model. The harness's own generic fallback is 256K and the live
+ * subscription listing reports the standard tier at 256K; a larger window is
+ * only used when a listing/configuration explicitly declares it.
+ */
+export const DEFAULT_CONTEXT_WINDOW = 256_000
 export const DEFAULT_MAX_TOKENS = 64_000
+export const PROMPT_SAMPLE_TTL_MS = 30 * 60_000
+const MAX_PROMPT_SAMPLES = 256
 /** Leave a tiny remainder so compaction, not a 1-token completion, owns a full window. */
 export const MIN_COMPLETION_TOKENS = 16
 const STREAM_IDLE_TIMEOUT_CODE = 'LLM_STREAM_IDLE_TIMEOUT'
@@ -108,10 +127,14 @@ function asEffort(value: unknown): XaiReasoningEffort | undefined {
     : undefined
 }
 
-function largerWindow(declared: number | undefined, listed: number | undefined): number | undefined {
-  if (declared === undefined) return listed
-  if (listed === undefined) return declared
-  return Math.max(declared, listed)
+function asApiBackend(value: unknown): XaiApiBackend | undefined {
+  if (typeof value !== 'string') return undefined
+  const normalized = value.trim().toLowerCase()
+  if (normalized === 'responses') return 'responses'
+  if (normalized === 'chat_completions' || normalized === 'chat-completions' || normalized === 'chat') {
+    return 'chat_completions'
+  }
+  return undefined
 }
 
 function smallerPositive(declared: number | undefined, listed: number | undefined): number | undefined {
@@ -154,6 +177,7 @@ export function catalogModelFromListing(value: unknown): XaiCatalogModel | undef
   const defaultEffort = listedDefault
     ?? asEffort(record.reasoning_effort)
     ?? (efforts.includes('high') ? 'high' : efforts.find(effort => effort !== 'off'))
+  const apiBackend = asApiBackend(record.api_backend) ?? asApiBackend(record.apiBackend)
   return {
     id,
     ...stringField(record.name) === undefined ? {} : { name: stringField(record.name) },
@@ -165,6 +189,7 @@ export function catalogModelFromListing(value: unknown): XaiCatalogModel | undef
     inputModalities: ['text', 'image'],
     ...efforts.length === 0 ? {} : { reasoningEfforts: efforts },
     ...defaultEffort === undefined ? {} : { defaultEffort },
+    ...apiBackend === undefined ? {} : { apiBackend },
   }
 }
 
@@ -179,15 +204,36 @@ export function mergeXaiCatalog(
   for (const model of fallback) {
     const live = byId.get(model.id)
     if (live === undefined) continue
+    const listedWindow = numberField(live.contextWindow)
+    const declaredWindow = numberField(model.contextWindow)
+    // Provenance order: a live listing is the measured/declared standard
+    // capability; otherwise an explicit standard/configured fallback is kept.
+    const standardContextWindow = listedWindow
+      ?? numberField(model.standardContextWindow)
+      ?? declaredWindow
+    const tier = model.contextTier ?? live.contextTier
+    const longContextWindow = numberField(live.longContextWindow) ?? numberField(model.longContextWindow)
+    let contextWindow: number | undefined
+    if (tier === 'long') {
+      // Long context is only active on an explicit opt-in, never by taking a
+      // maximum between the standard listing and a larger fallback.
+      contextWindow = longContextWindow ?? declaredWindow ?? standardContextWindow
+    } else if (listedWindow !== undefined) {
+      // The service's listing reports the standard tier; do not silently
+      // upgrade it to a larger unverified/estimated fallback.
+      contextWindow = listedWindow
+    } else {
+      contextWindow = declaredWindow ?? standardContextWindow
+    }
     byId.set(model.id, {
       ...model,
       ...live,
       reasoningEfforts: live.reasoningEfforts ?? model.reasoningEfforts,
       defaultEffort: live.defaultEffort ?? model.defaultEffort,
-      // The subscription listing reports the standard 256K window. Keep the
-      // declared long-context window when it is larger, so the session meter
-      // does not fall back to that smaller advertised value.
-      contextWindow: largerWindow(model.contextWindow, live.contextWindow),
+      ...contextWindow === undefined ? {} : { contextWindow },
+      ...standardContextWindow === undefined ? {} : { standardContextWindow },
+      ...longContextWindow === undefined ? {} : { longContextWindow },
+      ...tier === undefined ? {} : { contextTier: tier },
       // A listing can advertise an output cap larger than the context window.
       // Keep the declared cap unless the listing names a smaller positive one.
       maxTokens: smallerPositive(model.maxTokens, live.maxTokens),
@@ -299,16 +345,68 @@ export function httpErrorCode(status: number, error?: WireError['error']): XaiFa
   return `HTTP_${status}`
 }
 
-function contextWindowFor(
-  connection: XaiConnectionOptions,
-  catalog: readonly XaiCatalogModel[],
-  model: string,
-): number {
-  return catalog.find(entry => entry.id === model)?.contextWindow ?? connection.defaultContextWindow
+function contextWindowForEntry(entry: XaiCatalogModel | undefined, fallback: number): number {
+  if (entry === undefined) return fallback
+  const direct = numberField(entry.contextWindow)
+  if (direct !== undefined) return direct
+  if (entry.contextTier === 'long') {
+    const longWindow = numberField(entry.longContextWindow)
+    if (longWindow !== undefined) return longWindow
+  }
+  return numberField(entry.standardContextWindow) ?? fallback
 }
 
-function sessionBudgetKey(options: GenerateOptions): string {
-  return options.sessionId === undefined ? '' : String(options.sessionId)
+function contextTierForEntry(entry: XaiCatalogModel | undefined): 'standard' | 'long' {
+  return entry?.contextTier === 'long' ? 'long' : 'standard'
+}
+
+interface RequestScope {
+  provider: string
+  sessionId?: string
+  account?: string
+  model: string
+  backend: XaiApiBackend
+  contextWindow: number
+  contextTier: 'standard' | 'long'
+}
+
+function sampleKey(scope: RequestScope): string | undefined {
+  if (scope.sessionId === undefined || scope.account === undefined) return undefined
+  return JSON.stringify([
+    scope.provider,
+    scope.sessionId,
+    scope.account,
+    scope.model,
+    scope.backend,
+    scope.contextWindow,
+    scope.contextTier,
+  ])
+}
+
+interface PromptSampleEntry {
+  budget: LastPromptBudget
+  recordedAt: number
+  sequence: number
+}
+
+function stableSessionId(options: GenerateOptions): string | undefined {
+  if (options.sessionId === undefined) return undefined
+  const value = String(options.sessionId).trim()
+  return value.length === 0 ? undefined : value
+}
+
+function validBudget(budget: LastPromptBudget): boolean {
+  return Number.isFinite(budget.promptTokens)
+    && budget.promptTokens >= 0
+    && Number.isFinite(budget.estimate)
+    && budget.estimate >= 0
+}
+
+function accountDigest(accessToken: string): string | undefined {
+  const token = accessToken.trim()
+  if (token.length === 0) return undefined
+  // Store only an irreversible opaque fingerprint; never the token itself.
+  return createHash('sha256').update(token).digest('hex').slice(0, 32)
 }
 
 function overflowError(promptTokens: number, contextWindow: number, maxTokens: number): LlmError {
@@ -334,11 +432,118 @@ export class XaiAdapter extends LlmAdapter {
     return undefined
   }
 
-  private readonly lastPrompt = new Map<string, LastPromptBudget>()
+  private readonly promptSamples = new Map<string, PromptSampleEntry>()
+  private readonly legacyPrompt = new Map<string, PromptSampleEntry>()
+  private requestSequence = 0
 
-  /** Test / recovery hook: seed the last successful prompt sample for a session. */
+  private now(): number {
+    return this.config.now?.() ?? Date.now()
+  }
+
+  /**
+   * Test / recovery hook: seed a prompt sample for one session. An empty session
+   * id is ignored. Production code never calls this; every live request
+   * stores and looks up samples under its full frozen attempt scope.
+   */
   rememberPrompt(sessionId: string, budget: LastPromptBudget): void {
-    this.lastPrompt.set(sessionId, budget)
+    const key = sessionId.trim()
+    if (key.length === 0 || !validBudget(budget)) return
+    this.pruneSamples(this.legacyPrompt, this.now())
+    this.setBounded(this.legacyPrompt, key, {
+      budget: { promptTokens: budget.promptTokens, estimate: budget.estimate },
+      recordedAt: this.now(),
+      sequence: 0,
+    })
+  }
+
+  /** Drop every cached prompt sample (bounded store explicit clear). */
+  clearPromptSamples(): void {
+    this.promptSamples.clear()
+    this.legacyPrompt.clear()
+  }
+
+  private pruneSamples(store: Map<string, PromptSampleEntry>, now: number): void {
+    for (const [key, entry] of store) {
+      if (now - entry.recordedAt >= PROMPT_SAMPLE_TTL_MS) store.delete(key)
+    }
+  }
+
+  private setBounded(store: Map<string, PromptSampleEntry>, key: string, entry: PromptSampleEntry): void {
+    store.delete(key)
+    store.set(key, entry)
+    while (store.size > MAX_PROMPT_SAMPLES) {
+      const oldest = store.keys().next().value
+      if (oldest === undefined) break
+      store.delete(oldest)
+    }
+  }
+
+  private lookupLegacy(options: GenerateOptions): LastPromptBudget | undefined {
+    const sessionId = stableSessionId(options)
+    if (sessionId === undefined) return undefined
+    const now = this.now()
+    this.pruneSamples(this.legacyPrompt, now)
+    return this.legacyPrompt.get(sessionId)?.budget
+  }
+
+  private modelRoute(
+    connection: XaiConnectionOptions,
+    model: string,
+  ): { backend: XaiApiBackend; contextWindow: number; contextTier: 'standard' | 'long' } {
+    // Read the dynamic catalog once so backend, window and tier describe the
+    // same model entry for one frozen request attempt.
+    const catalog = this.catalog()
+    const entry = catalog.find(candidate => candidate.id === model)
+    return {
+      backend: entry?.apiBackend ?? 'chat_completions',
+      contextWindow: contextWindowForEntry(entry, connection.defaultContextWindow),
+      contextTier: contextTierForEntry(entry),
+    }
+  }
+
+  private captureScope(
+    options: GenerateOptions,
+    connection: XaiConnectionOptions,
+    token: string,
+  ): RequestScope {
+    const route = this.modelRoute(connection, options.model)
+    return {
+      provider: options.provider,
+      sessionId: stableSessionId(options),
+      account: accountDigest(token),
+      model: options.model,
+      backend: route.backend,
+      contextWindow: route.contextWindow,
+      contextTier: route.contextTier,
+    }
+  }
+
+  private lookupScoped(scope: RequestScope): LastPromptBudget | undefined {
+    const key = sampleKey(scope)
+    if (key === undefined) return undefined
+    const now = this.now()
+    this.pruneSamples(this.promptSamples, now)
+    return this.promptSamples.get(key)?.budget
+  }
+
+  private recordSample(
+    options: GenerateOptions,
+    scope: RequestScope,
+    sequence: number,
+    budget: LastPromptBudget,
+  ): void {
+    if (!validBudget(budget) || options.purpose === 'compaction' || options.purpose === 'session-title') return
+    const key = sampleKey(scope)
+    if (key === undefined) return
+    const now = this.now()
+    this.pruneSamples(this.promptSamples, now)
+    const existing = this.promptSamples.get(key)
+    if (existing !== undefined && existing.sequence > sequence) return
+    this.setBounded(this.promptSamples, key, {
+      budget: { promptTokens: budget.promptTokens, estimate: budget.estimate },
+      recordedAt: now,
+      sequence,
+    })
   }
 
   override providerInfo(provider: string): LlmProviderInfo {
@@ -365,8 +570,9 @@ export class XaiAdapter extends LlmAdapter {
     _signal?: AbortSignal,
   ): Promise<LlmResolvedModelInfo> {
     const connection = this.config.options()
-    const configured = this.catalog().find(entry => entry.id === model)
-    const contextWindow = configured?.contextWindow ?? connection.defaultContextWindow
+    const catalog = this.catalog()
+    const configured = catalog.find(entry => entry.id === model)
+    const contextWindow = contextWindowForEntry(configured, connection.defaultContextWindow)
     const efforts = configured?.reasoningEfforts ?? ['off', 'low', 'medium', 'high', 'xhigh']
     const defaultEffort = configured?.defaultEffort
       ?? connection.defaults.reasoningEffort
@@ -385,29 +591,20 @@ export class XaiAdapter extends LlmAdapter {
     })
   }
 
-  private assertFitsContext(options: GenerateOptions, connection: XaiConnectionOptions): void {
-    const plan = this.planBudget(options, connection)
-    if (plan.overflow) {
-      throw overflowError(
-        plan.promptTokens ?? 0,
-        contextWindowFor(connection, this.catalog(), options.model),
-        options.maxTokens ?? connection.maxTokens,
-      )
-    }
-  }
-
-  private planBudget(options: GenerateOptions, connection: XaiConnectionOptions) {
+  private planBudget(
+    options: GenerateOptions,
+    connection: XaiConnectionOptions,
+    contextWindow: number,
+    sample?: LastPromptBudget,
+  ) {
     const estimate = estimateRequestTokens(options)
-    const promptTokens = projectedPromptTokens(
-      this.lastPrompt.get(sessionBudgetKey(options)),
-      estimate,
-    )
+    const promptTokens = projectedPromptTokens(sample, estimate) ?? estimate
     return {
       estimate,
       promptTokens,
       ...planRequestBudget({
         promptTokens,
-        contextWindow: contextWindowFor(connection, this.catalog(), options.model),
+        contextWindow,
         requestedMax: options.maxTokens ?? connection.maxTokens,
         minRemaining: MIN_COMPLETION_TOKENS,
         purpose: options.purpose,
@@ -417,24 +614,51 @@ export class XaiAdapter extends LlmAdapter {
 
   async * stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
     const connection = this.config.options()
-    this.assertFitsContext(options, connection)
+    const earlyRoute = this.modelRoute(connection, options.model)
+    const earlyPlan = this.planBudget(options, connection, earlyRoute.contextWindow, this.lookupLegacy(options))
+    if (earlyPlan.overflow) {
+      throw overflowError(
+        earlyPlan.promptTokens ?? 0,
+        earlyRoute.contextWindow,
+        options.maxTokens ?? connection.maxTokens,
+      )
+    }
     let accessToken = await this.config.resolveAccessToken(connection)
+    let attemptScope = this.captureScope(options, connection, accessToken)
+    const scopedSample = this.lookupScoped(attemptScope)
+    const initialPlan = this.planBudget(
+      options,
+      connection,
+      attemptScope.contextWindow,
+      scopedSample ?? this.lookupLegacy(options),
+    )
+    if (initialPlan.overflow) {
+      throw overflowError(
+        initialPlan.promptTokens ?? 0,
+        attemptScope.contextWindow,
+        options.maxTokens ?? connection.maxTokens,
+      )
+    }
+    const sequence = ++this.requestSequence
     const consumer = new AbortController()
     const upstream = options.signal === undefined
       ? consumer.signal
       : AbortSignal.any([options.signal, consumer.signal])
     using watchdog = idleWatchdog(upstream, connection.streamIdleTimeoutMs, STREAM_IDLE_TIMEOUT_CODE)
     const images = await this.resolveImages(options, connection)
-    const startRequest = (token: string) => this.request(
+    const startRequest = (token: string, scope: RequestScope) => this.request(
       options,
       watchdog.signal,
       connection,
       token,
+      scope,
       images,
       () => { watchdog.pulse() },
+      sequence,
     )
-    let iterator = startRequest(accessToken)[Symbol.asyncIterator]()
+    let iterator = startRequest(accessToken, attemptScope)[Symbol.asyncIterator]()
     let exhausted = false
+    let emitted = false
     try {
       while (true) {
         const result = await watchdog.next(iterator)
@@ -442,16 +666,23 @@ export class XaiAdapter extends LlmAdapter {
           exhausted = true
           return
         }
+        emitted = true
         yield result.value
       }
     } catch (error: unknown) {
       if (
-        error instanceof LlmError
+        !emitted
+        && error instanceof LlmError
         && this.config.refreshAccessToken !== undefined
         && (error.code === 'AUTH' || error.failure.status === 401 || error.failure.status === 403)
       ) {
-        accessToken = await this.config.refreshAccessToken(connection)
-        iterator = startRequest(accessToken)[Symbol.asyncIterator]()
+        // The refused generation travels with the request so a refresh that is
+        // already superseded reuses the newer verified token.
+        accessToken = await this.config.refreshAccessToken(connection, accessToken)
+        // The new attempt reads the real fresh token and the current catalog
+        // scope again; the failed attempt's snapshot is never reused.
+        attemptScope = this.captureScope(options, connection, accessToken)
+        iterator = startRequest(accessToken, attemptScope)[Symbol.asyncIterator]()
         try {
           while (true) {
             const result = await watchdog.next(iterator)
@@ -459,6 +690,7 @@ export class XaiAdapter extends LlmAdapter {
               exhausted = true
               return
             }
+            emitted = true
             yield result.value
           }
         } catch (retryError: unknown) {
@@ -530,32 +762,45 @@ export class XaiAdapter extends LlmAdapter {
     signal: AbortSignal,
     connection: XaiConnectionOptions,
     accessToken: string,
+    scope: RequestScope,
     images: ImageDataByAttachmentId,
     onComment: () => void,
+    sequence: number,
   ): AsyncIterable<StreamChunk> {
-    const key = sessionBudgetKey(options)
-    const budget = this.planBudget(options, connection)
+    // Lookup, backend selection and the terminal sample write all use this
+    // frozen attempt scope. A catalog edit during streaming cannot move the
+    // old request's usage into the new backend/window/tier key.
+    const scopedSample = this.lookupScoped(scope)
+    const budget = this.planBudget(
+      options,
+      connection,
+      scope.contextWindow,
+      scopedSample ?? this.lookupLegacy(options),
+    )
     if (budget.overflow) {
       throw overflowError(
         budget.promptTokens ?? 0,
-        contextWindowFor(connection, this.catalog(), options.model),
+        scope.contextWindow,
         options.maxTokens ?? connection.maxTokens,
       )
     }
-    const body = serializeRequest(
-      budget.maxTokens === undefined
-        ? options
-        : { ...options, maxTokens: budget.maxTokens },
-      connection.defaults,
-      images,
-    )
+    const backend = scope.backend
+    const wireOptions = budget.maxTokens === undefined
+      ? options
+      : { ...options, maxTokens: budget.maxTokens }
+    const body = backend === 'responses'
+      ? serializeResponsesRequest(wireOptions, connection.defaults, images)
+      : serializeRequest(wireOptions, connection.defaults, images)
     const payload = JSON.stringify(body)
     const headers: Record<string, string> = {
       authorization: `Bearer ${accessToken}`,
       'content-type': 'application/json',
       accept: 'text/event-stream',
-      ...grokClientHeaders(connection.clientVersion, connection.clientMode),
+      // Keep the Grok workspace identity from the same client-version pin as
+      // the version header; the generic attribution header would otherwise
+      // overwrite `user-agent` with the harness identity.
       ...attributionHeaders(),
+      ...grokClientHeaders(connection.clientVersion, connection.clientMode),
       ...options.sessionId !== undefined
         ? { 'x-deepseek-harness-session-id': String(options.sessionId) }
         : {},
@@ -563,7 +808,7 @@ export class XaiAdapter extends LlmAdapter {
     const dispatcher = proxyDispatcher()
     let response: Response
     try {
-      response = await undiciFetch(`${connection.baseURL}/chat/completions`, {
+      response = await undiciFetch(`${connection.baseURL}/${backend === 'responses' ? 'responses' : 'chat/completions'}`, {
         method: 'POST',
         headers,
         body: payload,
@@ -595,14 +840,28 @@ export class XaiAdapter extends LlmAdapter {
       })
     }
     if (!response.body) throw new LlmError('xAI API returned no response body', 'EMPTY_RESPONSE')
-    for await (const chunk of translate(parseSse(response.body, onComment))) {
+    const payloads = parseSse(
+      response.body,
+      onComment,
+      backend === 'responses' ? { requireDone: false } : undefined,
+    )
+    const chunks = backend === 'responses' ? translateResponses(payloads) : translate(payloads)
+    let lastUsage: Extract<StreamChunk, { type: 'usage' }> | undefined
+    for await (const chunk of chunks) {
       if (chunk.type === 'usage') {
-        if (options.purpose !== 'compaction' && options.purpose !== 'session-title') {
-          this.lastPrompt.set(key, {
-            promptTokens: promptTokensFromUsage(chunk.usage),
-            estimate: budget.estimate,
-          })
-        }
+        lastUsage = chunk
+      }
+      if (
+        chunk.type === 'finish'
+        && lastUsage !== undefined
+        && (chunk.reason.kind === 'stop' || chunk.reason.kind === 'tool-calls')
+        && options.purpose !== 'compaction'
+        && options.purpose !== 'session-title'
+      ) {
+        this.recordSample(options, scope, sequence, {
+          promptTokens: promptTokensFromUsage(lastUsage.usage),
+          estimate: budget.estimate,
+        })
       }
       yield chunk
     }

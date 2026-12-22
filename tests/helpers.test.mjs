@@ -1,9 +1,10 @@
+import './isolate.mjs'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { serializeRequest, reasoningEffort } from '../lib/serialize.js'
 import { mapFinishReason, mapUsage, translate } from '../lib/translate.js'
 import { normalizeTokens } from '../lib/oauth.js'
-import { AccountSession, CreditUnauthorized } from '../lib/account.js'
+import { AccountSession, CreditUnauthorized, verifyAccessOnlyGrant } from '../lib/account.js'
 import {
   Config,
   plainConfig,
@@ -24,6 +25,7 @@ import {
   rememberRejectedTokens,
   tokenFreshness,
   tokenWasRejected,
+  notifyModelsUpdated,
 } from '../lib/index.js'
 test('reasoningEffort maps max to xhigh and rejects unknown levels', () => {
   assert.equal(reasoningEffort('high'), 'high')
@@ -110,7 +112,9 @@ test('resolveAdapterOptions advertises a Grok CLI version the chat proxy accepts
     'user-agent': 'xai-grok-workspace/1.0.98',
   })
   assert.equal(options.models[0]?.id, 'grok-4.7')
-  assert.equal(options.models[0]?.contextWindow, 500_000)
+  assert.equal(options.models[0]?.contextWindow, 256_000)
+  assert.equal(options.models[0]?.standardContextWindow, 256_000)
+  assert.equal(options.models[0]?.longContextWindow, 500_000)
   assert.equal(options.defaults.reasoningEffort, 'high')
 })
 
@@ -127,7 +131,7 @@ import {
   planRequestBudget,
   shouldTriggerCompaction,
 } from '../lib/context-budget.js'
-import { mkdtemp, mkdir, readFile, writeFile } from 'node:fs/promises'
+import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -245,9 +249,12 @@ test('bootstrap reuses a local token, skips login, and writes dsh defaults', asy
       loggedIn = true
       throw new Error('login should not run')
     },
+    // R4-A: reuse now needs server evidence; this test supplies the seam.
+    verify: async () => undefined,
     applyDefault: async () => 'file',
   })
   assert.equal(result.tokens?.accessToken, 'abc')
+  assert.equal(result.verified, true)
   assert.equal(result.loggedIn, false)
   assert.equal(result.dsh, 'file')
   assert.equal(loggedIn, false)
@@ -366,18 +373,18 @@ import { runRefreshDaemon } from '../lib/cli.js'
 
 test('two processes share one refresh instead of rotating the token twice', async () => {
   const home = await mkdtemp(join(tmpdir(), 'dsh-xai-lock-'))
-  const root = join(home, 'plugin')
-  await mkdir(join(root, 'lib'), { recursive: true })
-  await writeFile(join(root, 'package.json'), JSON.stringify({ name: 'refresh-lock', type: 'module' }))
-  await writeFile(join(root, 'lib', 'oauth.js'), await readFile(new URL('../lib/oauth.js', import.meta.url)))
   const auth = join(home, 'auth.json')
   await writeFile(auth, JSON.stringify({
     access_token: 'old-access', refresh_token: 'old-refresh', expires_at: Date.now() - 1000,
   }))
-  const probe = join(fileURLToPath(new URL('.', import.meta.url)), `refresh-lock-${Date.now()}.mjs`)
+  // The probe belongs in the temporary tree, never in the repository's tests/
+  // directory: a killed run must not leave a generated file there. It imports
+  // the real built module by absolute URL, so module resolution still walks the
+  // repository's node_modules for `undici`.
+  const probe = join(home, 'refresh-lock-probe.mjs')
   await writeFile(probe, `
     import { createServer } from 'node:http'
-    import { refreshStoredTokens } from '../lib/oauth.js'
+    import { refreshStoredTokens } from ${JSON.stringify(new URL('../lib/oauth.js', import.meta.url).href)}
     const hits = []
     const server = createServer((request, response) => {
       let body = ''
@@ -403,25 +410,31 @@ test('two processes share one refresh instead of rotating the token twice', asyn
     console.log(JSON.stringify({ hits: hits.length, same: refreshed.accessToken === second.accessToken }))
     server.close()
   `)
-  const { spawn } = await import('node:child_process')
-  const result = await new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, [probe], {
-      cwd: fileURLToPath(new URL('..', import.meta.url)),
-      env: { ...process.env, NODE_PATH: fileURLToPath(new URL('../node_modules', import.meta.url)) },
-      stdio: ['ignore', 'pipe', 'pipe'],
+  try {
+    const { spawn } = await import('node:child_process')
+    const result = await new Promise((resolve, reject) => {
+      const child = spawn(process.execPath, [probe], {
+        cwd: home,
+        env: { ...process.env, NODE_PATH: fileURLToPath(new URL('../node_modules', import.meta.url)) },
+        stdio: ['ignore', 'pipe', 'pipe'],
+      })
+      let output = ''
+      child.stdout.on('data', chunk => { output += chunk })
+      child.stderr.on('data', chunk => { output += chunk })
+      child.on('exit', code => code === 0 ? resolve(output) : reject(new Error(output)))
     })
-    let output = ''
-    child.stdout.on('data', chunk => { output += chunk })
-    child.stderr.on('data', chunk => { output += chunk })
-    child.on('exit', code => code === 0 ? resolve(output) : reject(new Error(output)))
-  })
-  assert.match(String(result), /"hits":1/)
-  assert.match(String(result), /"same":true/)
+    assert.match(String(result), /"hits":1/)
+    assert.match(String(result), /"same":true/)
+  } finally {
+    await rm(home, { recursive: true, force: true })
+  }
 })
 
-test('expired or unverified tokens without a refresh grant are not usable', () => {
+test('expired grants without a refresh token are unusable; unknown expiry with one is due', () => {
   assert.equal(tokenFreshness({ accessToken: 'a', refreshToken: null, expiresAt: Date.now() - 1, clientId: null, source: 'grok-bridge' }), 'expired-unrefreshable')
   assert.equal(tokenFreshness({ accessToken: 'a', refreshToken: null, expiresAt: null, clientId: null, source: 'grok-bridge' }), 'unverified')
+  // R3-04: an unknown expiry is only "unverified" when there is no way to ask
+  // the server. With a refresh token it is eligible for one bounded refresh.
   assert.equal(tokenFreshness({ accessToken: 'a', refreshToken: 'r', expiresAt: null, clientId: null, source: 'grok-bridge' }), 'refresh-due')
 })
 
@@ -684,12 +697,12 @@ function adapterWith(options, liveCatalog) {
   })
 }
 
-test('resolveModel reports grok-4.7 with its own 500K window, not a generic default', async () => {
+test('resolveModel reports grok-4.7 conservative standard window, not an unverified 500K default', async () => {
   const adapter = adapterWith({})
   const resolved = await adapter.resolveModel('xai', 'grok-4.7')
   // A route that omits `context` leaves the harness on its own generic window,
   // which is the 256K fallback this catalog entry exists to prevent.
-  assert.equal(resolved.context?.contextWindow, 500_000)
+  assert.equal(resolved.context?.contextWindow, 256_000)
   assert.equal(resolved.defaultMaxTokens, 64_000)
   assert.equal(resolved.name, 'Grok 4.7')
   assert.deepEqual(resolved.inputModalities, ['text', 'image'])
@@ -710,10 +723,10 @@ test('listModels advertises grok-4.7 first so pickers land on the new default', 
 test('resolveModel still names a window for a model no catalog knows', async () => {
   const adapter = adapterWith({})
   const resolved = await adapter.resolveModel('xai', 'grok-9.9-unlisted')
-  assert.equal(resolved.context?.contextWindow, 500_000)
+  assert.equal(resolved.context?.contextWindow, 256_000)
 })
 
-test('resolveModel keeps 500K when xAI lists grok-4.7 without a window', async () => {
+test('resolveModel keeps the conservative standard window when xAI lists grok-4.7 without a window', async () => {
   // The subscription endpoint's /models payload names the model but discloses
   // no context_window. Without the catalog entry surviving that merge the route
   // reports nothing and the client falls back to its own 256K default.
@@ -721,7 +734,9 @@ test('resolveModel keeps 500K when xAI lists grok-4.7 without a window', async (
     [{
       id: 'grok-4.7',
       name: 'Grok 4.7',
-      contextWindow: 500_000,
+      contextWindow: 256_000,
+      standardContextWindow: 256_000,
+      longContextWindow: 500_000,
       maxTokens: 64_000,
       inputModalities: ['text', 'image'],
       reasoningEfforts: ['off', 'low', 'medium', 'high', 'xhigh'],
@@ -729,19 +744,27 @@ test('resolveModel keeps 500K when xAI lists grok-4.7 without a window', async (
     [{ id: 'grok-4.7', name: 'grok-4.7', inputModalities: ['text', 'image'] }],
   ))
   const resolved = await adapter.resolveModel('xai', 'grok-4.7')
-  assert.equal(resolved.context?.contextWindow, 500_000)
-  assert.equal(resolved.context?.contextWindow === 256_000, false)
+  assert.equal(resolved.context?.contextWindow, 256_000)
+  assert.equal(resolved.context?.contextWindow === 500_000, false)
   assert.equal(resolved.defaultMaxTokens, 64_000)
 })
 
-test('a live listing without context_window keeps the declared grok-4.7 window', () => {
+test('a live listing without context_window keeps the conservative standard window and long opt-in metadata', () => {
   // xAI's /models listing does not disclose context_window, so the catalog
   // entry has to survive the merge or the route loses its window again.
   const merged = mergeXaiCatalog(
-    [{ id: 'grok-4.7', contextWindow: 500_000, maxTokens: 64_000 }],
+    [{
+      id: 'grok-4.7',
+      contextWindow: 256_000,
+      standardContextWindow: 256_000,
+      longContextWindow: 500_000,
+      maxTokens: 64_000,
+    }],
     [{ id: 'grok-4.7', name: 'grok-4.7' }],
   )
-  assert.equal(merged[0]?.contextWindow, 500_000)
+  assert.equal(merged[0]?.contextWindow, 256_000)
+  assert.equal(merged[0]?.standardContextWindow, 256_000)
+  assert.equal(merged[0]?.longContextWindow, 500_000)
   assert.equal(merged[0]?.maxTokens, 64_000)
 })
 
@@ -753,24 +776,27 @@ test('a larger live window can raise the declared window', () => {
   assert.equal(merged[0]?.contextWindow, 1_000_000)
 })
 
-test('an unconfigured volatile model field keeps the declared long context', () => {
+test('an unconfigured volatile model field keeps conservative standard and long opt-in metadata', () => {
   // schemastery exposes an absent volatile array as {}, not undefined. The
-  // route still has to declare Grok 4.7 at 500K or the live 256K tier wins.
+  // route must declare the conservative standard window so a missing listing
+  // cannot pose the unverified 500K long estimate as a verified standard.
   const options = resolveAdapterOptions(plainConfig(new Config({})))
   const grok = options.models.find(model => model.id === 'grok-4.7')
-  assert.equal(grok?.contextWindow, 500_000)
-  assert.equal(options.defaultContextWindow, 500_000)
+  assert.equal(grok?.contextWindow, 256_000)
+  assert.equal(grok?.standardContextWindow, 256_000)
+  assert.equal(grok?.longContextWindow, 500_000)
+  assert.equal(options.defaultContextWindow, 256_000)
 })
 
-test('the subscription standard window does not shrink the declared long context', () => {
+test('the subscription standard window is not silently upgraded to a larger fallback', () => {
   // cli-chat-proxy reports grok-4.7 context_window as the 256K standard tier.
-  // The route still serves the 500K long context, so the smaller listing must
-  // not become the window the session meter displays.
+  // A larger fallback/long window is only active with an explicit long tier.
   const merged = mergeXaiCatalog(
     [{ id: 'grok-4.7', contextWindow: 500_000, maxTokens: 64_000 }],
     [{ id: 'grok-4.7', contextWindow: 256_000, maxTokens: 500_000 }],
   )
-  assert.equal(merged[0]?.contextWindow, 500_000)
+  assert.equal(merged[0]?.contextWindow, 256_000)
+  assert.equal(merged[0]?.standardContextWindow, 256_000)
   assert.equal(merged[0]?.maxTokens, 64_000)
 })
 
@@ -865,7 +891,7 @@ test('the guide server answers only under its own path token', async () => {
   }
 })
 
-test('manifest supports only the 0.2.1 rc line and newer', async () => {
+test('manifest declares the verified 0.2.x and 0.3.0-rc.1/rc.3/rc.4 hosts', async () => {
   const { readFile } = await import('node:fs/promises')
   const { dirname, join } = await import('node:path')
   const { fileURLToPath } = await import('node:url')
@@ -874,11 +900,13 @@ test('manifest supports only the 0.2.1 rc line and newer', async () => {
   const manifest = JSON.parse(await readFile(join(root, 'package.json'), 'utf8'))
   const releases = manifest.dsh?.compatibility?.dshReleases
   const range = manifest.dsh?.compatibility?.dsh
+  assert.equal(manifest.version, '0.6.0-dev.0')
+  assert.equal(manifest.license, 'SEE LICENSE IN LICENSE')
   assert.equal(manifest.dsh?.bundle?.patch, './cordis.patch.yml')
   assert.equal(manifest.engines?.node, '>=22.19')
 
   // Only verified releases are named, and everything below 0.2.1-rc is gone.
-  assert.deepEqual(Object.keys(releases).sort(), ['0.2.1-rc.2', '0.2.1-rc.5', '0.2.2-rc.1', '0.2.2-rc.3', '0.2.2-rc.5'])
+  assert.deepEqual(Object.keys(releases).sort(), ['0.2.1-rc.2', '0.2.1-rc.5', '0.2.2-rc.1', '0.2.2-rc.3', '0.2.2-rc.5', '0.3.0-rc.1', '0.3.0-rc.3', '0.3.0-rc.4'])
   for (const dropped of [
     '0.1.2-rc.1', '0.1.5-rc.1', '0.1.5-rc.2', '0.1.5-rc.3',
     '0.1.7-rc.1', '0.1.7-rc.2', '0.2.0-rc.1', '0.2.0-rc.2',
@@ -904,12 +932,18 @@ test('manifest supports only the 0.2.1 rc line and newer', async () => {
   assert.equal(inRange('0.2.2-rc.4'), true)
   assert.equal(inRange('0.2.2-rc.5'), true)
   assert.equal(inRange('0.2.2'), true)
+  // Supported: the verified 0.3.0-rc.1, rc.3 and rc.4 hosts and the rest of
+  // the 0.3.0 line.
+  assert.equal(inRange('0.3.0-rc.1'), true)
+  assert.equal(inRange('0.3.0-rc.3'), true)
+  assert.equal(inRange('0.3.0-rc.4'), true)
+  assert.equal(inRange('0.3.0'), true)
   // Rejected: anything below the supported rc line, plus unverified prereleases.
   assert.equal(inRange('0.2.1-rc.1'), false)
   assert.equal(inRange('0.2.1-alpha.5'), false)
   assert.equal(inRange('0.2.2-alpha.3'), false)
   assert.equal(inRange('0.2.3-rc.1'), false)
-  assert.equal(inRange('0.3.0-rc.1'), false)
+  assert.equal(inRange('0.3.1-rc.1'), false)
   assert.equal(
     semver.maxSatisfying(['0.2.0-rc.2', '0.2.1-rc.5', '0.2.2-rc.5'], range, { includePrerelease: true }),
     '0.2.2-rc.5',
@@ -954,10 +988,10 @@ test('the real dsh compatibility gate admits this manifest', async (t) => {
   const root = join(dirname(fileURLToPath(import.meta.url)), '..')
   const manifest = JSON.parse(await readFile(join(root, 'package.json'), 'utf8'))
   const evaluatePluginCompatibility = gate
-  for (const version of ['0.2.1-rc.2', '0.2.1-rc.3', '0.2.1-rc.4', '0.2.1-rc.5', '0.2.2-rc.1', '0.2.2-rc.3', '0.2.2-rc.5']) {
+  for (const version of ['0.2.1-rc.2', '0.2.1-rc.3', '0.2.1-rc.4', '0.2.1-rc.5', '0.2.2-rc.1', '0.2.2-rc.3', '0.2.2-rc.5', '0.3.0-rc.1', '0.3.0-rc.3', '0.3.0-rc.4']) {
     assert.equal(evaluatePluginCompatibility(manifest, {}, version), undefined, `dsh ${version} must be admitted`)
   }
-  for (const version of ['0.1.5-rc.3', '0.1.7-rc.2', '0.2.0-rc.2', '0.2.1-rc.1', '0.2.1-alpha.5', '0.3.0-rc.1']) {
+  for (const version of ['0.1.5-rc.3', '0.1.7-rc.2', '0.2.0-rc.2', '0.2.1-rc.1', '0.2.1-alpha.5', '0.3.1-rc.1']) {
     assert.notEqual(evaluatePluginCompatibility(manifest, {}, version), undefined, `dsh ${version} must be rejected`)
   }
 })
@@ -1095,7 +1129,7 @@ test('an expired stored token is refreshed, not treated as a dead login', async 
   }
   const tokens = await loadStoredTokens(config)
   assert.equal(tokenNeedsRefresh(tokens), true)
-  assert.equal(refreshGrantRejected(new Error('xAI OAuth token refresh failed (HTTP 400): invalid_grant: Invalid or unknown refresh token')), true)
+  assert.equal(refreshGrantRejected({ name: 'OAuthOperationError', stage: 'refresh', status: 400, providerCode: 'invalid_grant', permanent: true }), true)
   assert.equal(refreshGrantRejected(new Error('xAI OAuth token refresh failed (HTTP 503): upstream unavailable')), false)
   assert.equal(refreshGrantRejected(new Error('fetch failed')), false)
 })
@@ -1203,10 +1237,10 @@ test('credit reset time comes from the current period end', () => {
 })
 
 test('account issues keep a temporary failure signed in and name exhaustion', () => {
-  assert.equal(classifyAccountIssue(new Error('xAI OAuth token refresh failed (HTTP 400): invalid_grant: Invalid or unknown refresh token')), 'refresh-rejected')
-  assert.equal(classifyAccountIssue(new Error('xAI OAuth token refresh failed (HTTP 503): upstream unavailable')), 'temporary-unavailable')
-  assert.equal(classifyAccountIssue(new Error('fetch failed')), 'temporary-unavailable')
-  assert.equal(classifyAccountIssue(new Error('SuperGrok credit quota exhausted')), 'quota-exhausted')
+  assert.equal(classifyAccountIssue({ stage: 'refresh', status: 400, providerCode: 'invalid_grant', permanent: true }), 'refresh-rejected')
+  assert.equal(classifyAccountIssue({ stage: 'refresh', status: 503, permanent: false, code: 'ETIMEDOUT' }), 'temporary-unavailable')
+  assert.equal(classifyAccountIssue({ status: 500, code: 'ECONNRESET' }), 'temporary-unavailable')
+  assert.equal(classifyAccountIssue({ stage: 'billing', providerCode: 'quota' }), 'quota-exhausted')
   assert.equal(usageCommandText({ phase: 'signed-in', issue: 'quota-exhausted' }), 'SuperGrok credit is exhausted.')
   assert.equal(usageCommandText({ phase: 'signed-in', issue: 'temporary-unavailable' }), 'SuperGrok credit is temporarily unavailable.')
 })
@@ -1214,16 +1248,19 @@ test('account issues keep a temporary failure signed in and name exhaustion', ()
 test('a billing 401 refreshes once and keeps the login', async () => {
   let reads = 0
   let refreshes = 0
+  // The refresh really rotates the store: a commit is only accepted when the
+  // store still holds the generation the successful retry read used.
+  let accessToken = 'expired-access-token'
   const reader = {
     async loadTokens() {
       return {
-        accessToken: 'rejected-access-token', refreshToken: 'live-refresh-token',
+        accessToken, refreshToken: 'live-refresh-token',
         expiresAt: Date.now() + 3_600_000, clientId: null, source: 'grok-bridge',
       }
     },
     async discardRejected() { throw new Error('a billing refusal must not discard the login') },
-    async accessToken() { return 'expired-access-token' },
-    async refreshAfterUnauthorized() { refreshes += 1; return 'fresh-access-token' },
+    async accessToken() { return accessToken },
+    async refreshAfterUnauthorized() { refreshes += 1; accessToken = 'fresh-access-token'; return accessToken },
     async startDevice() { throw new Error('unused') },
     async pollDevice() { throw new Error('unused') },
     async open() { return false },
@@ -1259,10 +1296,10 @@ test('HTTP 400 invalid_grant retires the saved login and starts a new grant', as
       discarded += 1
     },
     async accessToken() {
-      throw new Error('xAI OAuth token refresh failed (HTTP 400): invalid_grant: Invalid or unknown refresh token')
+      throw { name: 'OAuthOperationError', stage: 'refresh', status: 400, providerCode: 'invalid_grant', permanent: true }
     },
     async refreshAfterUnauthorized() {
-      throw new Error('xAI OAuth token refresh failed (HTTP 400): invalid_grant: Invalid or unknown refresh token')
+      throw { name: 'OAuthOperationError', stage: 'refresh', status: 400, providerCode: 'invalid_grant', permanent: true }
     },
     async startDevice() {
       return {
@@ -1299,11 +1336,14 @@ test('HTTP 400 invalid_grant retires the saved login and starts a new grant', as
   assert.equal(rejected.phase, 'signed-out')
   assert.equal(rejected.reauthorizationRequired, true)
   assert.equal(rejected.remainingPercent, undefined)
-  assert.equal(discarded, 1)
+  // R3-02: retirement happens once, inside the oauth store transaction, with a
+  // compare-and-retire on the exact generation. The session must not perform a
+  // second, unlocked deletion of its own.
+  assert.equal(discarded, 0)
   const waiting = await session.beginLogin(false)
   assert.equal(waiting.phase, 'waiting')
   assert.equal(waiting.userCode, 'WXYZ-1234')
-  assert.equal(discarded, 2)
+  assert.equal(discarded, 0)
   session.dispose()
 })
 
@@ -1372,3 +1412,99 @@ test('account status never exposes tokens and login is one in-flight grant', asy
   assert.equal(polls >= 0, true)
 })
 
+
+test('DSH 0.3 emit: a throwing models-updated listener is logged separately', () => {
+  const warns = []
+  assert.doesNotThrow(() => notifyModelsUpdated({
+    emit: () => {
+      throw new AggregateError([new Error('listener boom')], 'aggregate')
+    },
+    logger: { warn: value => warns.push(value) },
+  }))
+  assert.equal(warns.length, 2)
+  assert.match(String(warns[0]), /listener threw/u)
+  assert.equal(warns[1] instanceof AggregateError, true)
+  assert.match(String(warns[1].errors[0]?.message), /listener boom/u)
+  let seen
+  notifyModelsUpdated({
+    emit: (event, provider) => { seen = [event, provider] },
+    logger: { warn() {} },
+  })
+  assert.deepEqual(seen, ['llm/models-updated', 'xai'])
+})
+
+test('bootstrap accepts an access-only grant when the quota is unreadable', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'dsh-xai-access-only-'))
+  const authFile = join(home, 'auth.json')
+  await writeFile(authFile, JSON.stringify({
+    access_token: 'access-only',
+    refresh_token: null,
+    expires_at: Date.now() + 60 * 60_000,
+  }))
+  const { createServer } = await import('node:http')
+  const paths = []
+  const server = createServer((request, response) => {
+    paths.push(request.url)
+    response.writeHead(200, { 'content-type': 'application/json' })
+    response.end('{}')
+  })
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+  const base = `http://127.0.0.1:${server.address().port}`
+  try {
+    let applied = false
+    const result = await bootstrapXaiOAuth({
+      authBase: 'https://auth.x.ai',
+      tokenPath: '/oauth2/token',
+      deviceCodePath: '/oauth2/device/code',
+      clientId: 'test',
+      scope: 'openid',
+      authFile,
+      grokCliAuthFile: join(home, 'missing.json'),
+      configFile: join(home, 'config.json'),
+    }, undefined, {
+      home,
+      interactive: false,
+      upstreamBase: base,
+      login: async () => {
+        throw new Error('login should not run')
+      },
+      applyDefault: async () => {
+        applied = true
+        return 'file'
+      },
+    })
+    assert.equal(result.verified, true)
+    assert.equal(result.dsh, 'file')
+    assert.equal(applied, true)
+    assert.equal(paths.some(path => path !== undefined && path.startsWith('/billing')), true)
+  } finally {
+    await new Promise(resolve => server.close(resolve))
+  }
+})
+
+test('verifyAccessOnlyGrant separates authorization from quota availability', async () => {
+  let status = 200
+  const { createServer } = await import('node:http')
+  const server = createServer((_request, response) => {
+    response.writeHead(status, { 'content-type': 'application/json' })
+    response.end('{}')
+  })
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+  const base = `http://127.0.0.1:${server.address().port}`
+  try {
+    // 200 with an unrecognized quota: the credential is accepted.
+    await assert.doesNotReject(() => verifyAccessOnlyGrant(base, 'access-only', '1.0.98', 'cli'))
+    status = 401
+    await assert.rejects(
+      () => verifyAccessOnlyGrant(base, 'access-only', '1.0.98', 'cli'),
+      CreditUnauthorized,
+    )
+    status = 500
+    await assert.rejects(
+      () => verifyAccessOnlyGrant(base, 'access-only', '1.0.98', 'cli'),
+      /did not accept the saved access token/u,
+    )
+  } finally {
+    await new Promise(resolve => server.close(resolve))
+  }
+})

@@ -3,9 +3,15 @@ import { LlmError } from '@deepseek-ai/dsh-llm'
 
 export const DONE = '[DONE]'
 
+export interface ParseSseOptions {
+  /** Chat Completions requires `[DONE]`; Responses ends on its terminal event. */
+  requireDone?: boolean
+}
+
 export async function* parseSse(
   stream: ReadableStream<Uint8Array>,
   onComment?: (comment: string) => void,
+  options: ParseSseOptions = {},
 ): AsyncGenerator<string> {
   const events = stream
     .pipeThrough(new TextDecoderStream())
@@ -14,5 +20,7 @@ export async function* parseSse(
     yield data
     if (data === DONE) return
   }
-  throw new LlmError('SSE stream ended without [DONE]', 'STREAM_CLOSED')
+  if (options.requireDone ?? true) {
+    throw new LlmError('SSE stream ended without [DONE]', 'STREAM_CLOSED')
+  }
 }
