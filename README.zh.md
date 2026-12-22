@@ -240,4 +240,10 @@ journalctl --user -u dsh-llm-xai-oauth.service -n 50
 
 ## License
 
-MIT
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
+
+[MIT + No Claude（MITNC-1.0）](LICENSE) 适用于项目版权持有人有权重新许可的原创材料。它是源码可用许可，不是 OSI 批准的开源许可。除第 2 节定义的当事方外，其他人仍可按其条款使用、修改和分发这些材料。
+
+第 2 节排除 Anthropic 及其关联方，以及按许可定义代表其行事的人员和系统，并保留针对这些当事方的权利（包括文本和数据挖掘）。独立第三方仍可为自己的非 Anthropic 目的选择自己的工具；这并不授予 Anthropic 对该作品的任何权利。
+
+此前已授予的 MIT 许可和第三方条款保持不变。该许可不是技术访问封锁。参见[上游 MITNC 指南](https://github.com/the-shop/mitnc)。

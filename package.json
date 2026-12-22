@@ -17,7 +17,7 @@
     "headless"
   ],
   "author": "cyjyyd",
-  "license": "MIT",
+  "license": "SEE LICENSE IN LICENSE",
   "type": "module",
   "main": "lib/index.js",
   "types": "lib/types/index.d.ts",
