@@ -68,15 +68,44 @@ export function mapUsage(usage: WireUsage): TokenUsage {
     throw new LlmError('xAI provider reported cached prompt tokens above the prompt total', 'MALFORMED_RESPONSE')
   }
   const reasoning = optionalTokenCount(usage.completion_tokens_details?.reasoning_tokens, 'reasoning')
+  const total = optionalTokenCount(usage.total_tokens, 'total')
+  const inclusiveTotal = prompt + completion
+  let outputTokens = completion
   if (reasoning !== undefined && reasoning > completion) {
-    throw new LlmError('xAI provider reported reasoning tokens above the completion total', 'MALFORMED_RESPONSE')
+    // Only a verifiable split total proves that completion excludes reasoning.
+    // Without it the payload stays ambiguous and is rejected as before.
+    if (total === undefined || total !== inclusiveTotal + reasoning) {
+      throw new LlmError('xAI provider reported reasoning tokens above the completion total', 'MALFORMED_RESPONSE')
+    }
+    outputTokens = completion + reasoning
+  } else if (total !== undefined) {
+    if (reasoning !== undefined && reasoning > 0 && total === inclusiveTotal + reasoning) {
+      // Split accounting: completion + reasoning are disjoint, while DSH's
+      // outputTokens includes reasoning as a subset.
+      outputTokens = completion + reasoning
+    } else if (total !== inclusiveTotal) {
+      throw new LlmError(
+        'xAI provider reported a total token count inconsistent with prompt and completion usage',
+        'MALFORMED_RESPONSE',
+      )
+    }
   }
   return {
     inputTokens: prompt - (cacheRead ?? 0),
-    outputTokens: completion,
+    outputTokens,
+    ...total === undefined ? {} : { totalTokens: total },
     ...cacheRead !== undefined ? { cacheReadTokens: cacheRead } : {},
     ...reasoning !== undefined ? { reasoningTokens: reasoning } : {},
   }
+}
+
+function sameUsage(left: TokenUsage, right: TokenUsage): boolean {
+  return left.inputTokens === right.inputTokens
+    && left.outputTokens === right.outputTokens
+    && left.totalTokens === right.totalTokens
+    && left.cacheReadTokens === right.cacheReadTokens
+    && left.cacheWriteTokens === right.cacheWriteTokens
+    && left.reasoningTokens === right.reasoningTokens
 }
 
 function closeBlock(block: OpenBlock): ContentBlock {
@@ -177,7 +206,13 @@ export async function* translate(payloads: AsyncIterable<string>): AsyncGenerato
       }
       if (typeof choice.finish_reason === 'string') pendingFinish = mapFinishReason(choice.finish_reason)
     }
-    if (chunk.usage) pendingUsage = mapUsage(chunk.usage)
+    if (chunk.usage) {
+      const mappedUsage = mapUsage(chunk.usage)
+      if (pendingUsage !== undefined && !sameUsage(pendingUsage, mappedUsage)) {
+        throw new LlmError('xAI provider returned inconsistent usage payloads within one stream', 'MALFORMED_RESPONSE')
+      }
+      pendingUsage = mappedUsage
+    }
   }
   throw new LlmError('SSE payload stream ended without [DONE]', 'STREAM_CLOSED')
 }

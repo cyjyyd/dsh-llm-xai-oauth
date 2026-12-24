@@ -60,6 +60,8 @@ export interface XaiCatalogModel {
   defaultEffort?: XaiReasoningEffort
   /** Wire protocol reported by the live catalog (`api_backend`) or configured. */
   apiBackend?: XaiApiBackend
+  /** Internal provenance of `apiBackend` after merging; never set by user config. */
+  apiBackendSource?: 'live' | 'static'
 }
 
 export interface XaiConnectionOptions {
@@ -71,7 +73,27 @@ export interface XaiConnectionOptions {
   defaultContextWindow: number
   models: readonly XaiCatalogModel[]
   streamIdleTimeoutMs: number
+  /** Bound for the first model request waiting on the startup live catalog. */
+  catalogReadyTimeoutMs: number
   retryPolicy: ResolvedRetryPolicy
+}
+
+export type CatalogWaitStatus = 'ready' | 'failed' | 'empty' | 'timeout' | 'cancelled' | 'unavailable'
+
+export interface CatalogWaitOutcome {
+  status: CatalogWaitStatus
+  source: 'live' | 'static'
+  modelCount?: number
+  reason?: string
+}
+
+export interface ModelRouteDecision {
+  model: string
+  backend: XaiApiBackend
+  /** Which declaration selected the backend, or that no declaration did. */
+  source: 'live-catalog' | 'static-config' | 'default-chat'
+  reason: string
+  catalogWait: string
 }
 
 export interface XaiAdapterOptions {
@@ -82,11 +104,19 @@ export interface XaiAdapterOptions {
   resolveAttachments?: () => AttachmentStore | undefined
   /** Live SuperGrok catalog; when present it outranks the static fallback. */
   liveCatalog?: () => readonly XaiCatalogModel[] | undefined
+  /**
+   * Wait (bounded by the plugin and cancellable by the caller) for the initial
+   * trusted catalog attempt before the first model route decision.
+   */
+  awaitCatalog?: (signal: AbortSignal | undefined, timeoutMs: number) => Promise<CatalogWaitOutcome>
+  /** Observability hook for the selected route; never receives credentials. */
+  onRouteDecision?: (decision: ModelRouteDecision) => void
   /** Clock seam for bounded prompt-sample TTL tests (defaults to Date.now). */
   now?: () => number
 }
 
 export const DEFAULT_STREAM_IDLE_TIMEOUT_MS = 300_000
+export const DEFAULT_CATALOG_READY_TIMEOUT_MS = 5_000
 /**
  * Conservative known standard upper bound, not a measured capability claim for
  * an unknown model. The harness's own generic fallback is 256K and the live
@@ -228,6 +258,11 @@ export function mergeXaiCatalog(
     byId.set(model.id, {
       ...model,
       ...live,
+      ...(live.apiBackend !== undefined
+        ? { apiBackendSource: 'live' as const }
+        : model.apiBackend !== undefined
+          ? { apiBackendSource: 'static' as const }
+          : {}),
       reasoningEfforts: live.reasoningEfforts ?? model.reasoningEfforts,
       defaultEffort: live.defaultEffort ?? model.defaultEffort,
       ...contextWindow === undefined ? {} : { contextWindow },
@@ -368,6 +403,9 @@ interface RequestScope {
   backend: XaiApiBackend
   contextWindow: number
   contextTier: 'standard' | 'long'
+  routeSource: ModelRouteDecision['source']
+  routeReason: string
+  catalogWait: string
 }
 
 function sampleKey(scope: RequestScope): string | undefined {
@@ -489,15 +527,44 @@ export class XaiAdapter extends LlmAdapter {
   private modelRoute(
     connection: XaiConnectionOptions,
     model: string,
-  ): { backend: XaiApiBackend; contextWindow: number; contextTier: 'standard' | 'long' } {
+    wait?: CatalogWaitOutcome,
+  ): {
+    backend: XaiApiBackend
+    contextWindow: number
+    contextTier: 'standard' | 'long'
+    source: ModelRouteDecision['source']
+    reason: string
+    catalogWait: string
+  } {
     // Read the dynamic catalog once so backend, window and tier describe the
     // same model entry for one frozen request attempt.
-    const catalog = this.catalog()
+    const live = this.config.liveCatalog?.()
+    const liveReady = live !== undefined && live.length > 0
+    const catalog = liveReady ? live : connection.models
     const entry = catalog.find(candidate => candidate.id === model)
+    const declared = entry?.apiBackend
+    const declaredSource = declared === undefined
+      ? undefined
+      : entry?.apiBackendSource ?? (liveReady ? 'live' : 'static')
+    const source: ModelRouteDecision['source'] = declared !== undefined
+      ? (declaredSource === 'static' ? 'static-config' : 'live-catalog')
+      : 'default-chat'
+    const reason = declared !== undefined
+      ? (declaredSource === 'static'
+        ? 'configured api_backend declaration'
+        : 'live api_backend declaration')
+      : entry === undefined
+        ? 'model is not present in the trusted catalog'
+        : liveReady
+          ? 'live catalog entry has no api_backend declaration'
+          : 'static catalog entry has no api_backend declaration'
     return {
-      backend: entry?.apiBackend ?? 'chat_completions',
+      backend: declared ?? 'chat_completions',
       contextWindow: contextWindowForEntry(entry, connection.defaultContextWindow),
       contextTier: contextTierForEntry(entry),
+      source,
+      reason,
+      catalogWait: wait?.status ?? (liveReady ? 'ready' : 'not-waited'),
     }
   }
 
@@ -505,8 +572,9 @@ export class XaiAdapter extends LlmAdapter {
     options: GenerateOptions,
     connection: XaiConnectionOptions,
     token: string,
+    catalogWait?: CatalogWaitOutcome,
   ): RequestScope {
-    const route = this.modelRoute(connection, options.model)
+    const route = this.modelRoute(connection, options.model, catalogWait)
     return {
       provider: options.provider,
       sessionId: stableSessionId(options),
@@ -515,6 +583,9 @@ export class XaiAdapter extends LlmAdapter {
       backend: route.backend,
       contextWindow: route.contextWindow,
       contextTier: route.contextTier,
+      routeSource: route.source,
+      routeReason: route.reason,
+      catalogWait: route.catalogWait,
     }
   }
 
@@ -614,7 +685,17 @@ export class XaiAdapter extends LlmAdapter {
 
   async * stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
     const connection = this.config.options()
-    const earlyRoute = this.modelRoute(connection, options.model)
+    const live = this.config.liveCatalog?.()
+    const catalogWait: CatalogWaitOutcome = this.config.awaitCatalog === undefined
+      ? {
+        status: live !== undefined && live.length > 0 ? 'ready' : 'unavailable',
+        source: live !== undefined && live.length > 0 ? 'live' : 'static',
+      }
+      : await this.config.awaitCatalog(options.signal, connection.catalogReadyTimeoutMs)
+    if (catalogWait.status === 'cancelled' || options.signal?.aborted) {
+      throw new LlmError('xAI request aborted by caller', 'ABORTED')
+    }
+    const earlyRoute = this.modelRoute(connection, options.model, catalogWait)
     const earlyPlan = this.planBudget(options, connection, earlyRoute.contextWindow, this.lookupLegacy(options))
     if (earlyPlan.overflow) {
       throw overflowError(
@@ -624,7 +705,7 @@ export class XaiAdapter extends LlmAdapter {
       )
     }
     let accessToken = await this.config.resolveAccessToken(connection)
-    let attemptScope = this.captureScope(options, connection, accessToken)
+    let attemptScope = this.captureScope(options, connection, accessToken, catalogWait)
     const scopedSample = this.lookupScoped(attemptScope)
     const initialPlan = this.planBudget(
       options,
@@ -681,7 +762,7 @@ export class XaiAdapter extends LlmAdapter {
         accessToken = await this.config.refreshAccessToken(connection, accessToken)
         // The new attempt reads the real fresh token and the current catalog
         // scope again; the failed attempt's snapshot is never reused.
-        attemptScope = this.captureScope(options, connection, accessToken)
+        attemptScope = this.captureScope(options, connection, accessToken, catalogWait)
         iterator = startRequest(accessToken, attemptScope)[Symbol.asyncIterator]()
         try {
           while (true) {
@@ -785,6 +866,17 @@ export class XaiAdapter extends LlmAdapter {
       )
     }
     const backend = scope.backend
+    try {
+      this.config.onRouteDecision?.({
+        model: options.model,
+        backend: scope.backend,
+        source: scope.routeSource,
+        reason: scope.routeReason,
+        catalogWait: scope.catalogWait,
+      })
+    } catch {
+      // Route observability must never affect the request.
+    }
     const wireOptions = budget.maxTokens === undefined
       ? options
       : { ...options, maxTokens: budget.maxTokens }

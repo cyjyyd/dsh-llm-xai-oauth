@@ -900,7 +900,7 @@ test('manifest declares the verified 0.2.x and 0.3.0-rc.1/rc.3/rc.4 hosts', asyn
   const manifest = JSON.parse(await readFile(join(root, 'package.json'), 'utf8'))
   const releases = manifest.dsh?.compatibility?.dshReleases
   const range = manifest.dsh?.compatibility?.dsh
-  assert.equal(manifest.version, '0.6.0-dev.0')
+  assert.equal(manifest.version, '0.6.0-dev.1')
   assert.equal(manifest.license, 'SEE LICENSE IN LICENSE')
   assert.equal(manifest.dsh?.bundle?.patch, './cordis.patch.yml')
   assert.equal(manifest.engines?.node, '>=22.19')
