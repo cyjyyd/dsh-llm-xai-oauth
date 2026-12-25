@@ -145,6 +145,7 @@ export async function startAccountHost(options = {}) {
       baseURL: `${providerBase}/v1`,
       clientVersion: '1.0.98',
       clientMode: 'cli',
+      ...options.config,
     })
     // Let the startup bootstrap settle before any count is observed.
     if (options.token !== null && options.token !== undefined) {

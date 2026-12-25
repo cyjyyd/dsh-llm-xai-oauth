@@ -385,7 +385,20 @@ export function grokClientHeaders(clientVersion: string, clientMode: string): Re
   }
 }
 
-export function proxyDispatcher(): ProxyAgent | undefined {
+/**
+ * Build the dispatcher for one outbound xAI call.
+ *
+ * A per-plugin proxy URL outranks the ambient environment. `direct`, `none`,
+ * and `off` are explicit opt-outs that force a direct connection even when the
+ * environment names a proxy. An empty value keeps the environment fallback so
+ * existing profiles behave unchanged.
+ */
+export function proxyDispatcher(configuredProxy?: string): ProxyAgent | undefined {
+  const configured = typeof configuredProxy === 'string' ? configuredProxy.trim() : ''
+  if (configured !== '') {
+    if (/^(?:direct|none|off)$/iu.test(configured)) return undefined
+    return new ProxyAgent(configured)
+  }
   const url = process.env.HTTPS_PROXY || process.env.https_proxy
     || process.env.HTTP_PROXY || process.env.http_proxy
   if (url === undefined || url === '') return undefined
@@ -396,8 +409,9 @@ async function postForm(
   url: string,
   fields: Record<string, string>,
   signal?: AbortSignal,
+  proxy?: string,
 ): Promise<{ ok: boolean; status: number; body: Record<string, unknown>; retryAfterMs?: number }> {
-  const dispatcher = proxyDispatcher()
+  const dispatcher = proxyDispatcher(proxy)
   const response = await undiciFetch(url, {
     method: 'POST',
     headers: {
@@ -432,7 +446,7 @@ async function requestRefresh(
     grant_type: 'refresh_token',
     refresh_token: refreshToken,
     client_id: clientId && clientId.length > 0 ? clientId : config.clientId,
-  }, signal)
+  }, signal, config.proxy)
   const access = typeof response.body.access_token === 'string' ? response.body.access_token : ''
   if (!response.ok || access === '') {
     const code = providerCode(response.body.error)
@@ -853,7 +867,7 @@ export async function startDeviceAuth(config: OAuthConfig, signal?: AbortSignal)
     client_id: config.clientId,
     scope: config.scope,
     referrer: 'dsh',
-  }, signal)
+  }, signal, config.proxy)
   if (!response.ok || typeof response.body.device_code !== 'string') {
     const error = typeof response.body.error === 'string' ? response.body.error : 'unknown error'
     throw new Error(`xAI device authorization failed (HTTP ${response.status}): ${error}`)
@@ -884,7 +898,7 @@ export async function pollDeviceAuth(
       grant_type: 'urn:ietf:params:oauth:grant-type:device_code',
       client_id: config.clientId,
       device_code: device.deviceCode,
-    }, signal)
+    }, signal, config.proxy)
     if (signal?.aborted) throw new Error('Login cancelled')
     if (response.ok && typeof response.body.access_token === 'string') {
       // The save waits on the store transaction; the signal is handed to it so

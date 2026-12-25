@@ -136,7 +136,7 @@ function findButton(tree, matches) {
 /**
  * Load client.js with a captured loader and a controllable fetch.
  */
-async function loadModule({ timers, fetchImpl }) {
+async function loadModule({ timers, fetchImpl, services = {} }) {
   const source = await readFile(CLIENT_SOURCE, 'utf8')
   const runtime = createRuntime()
   let definition
@@ -156,6 +156,7 @@ async function loadModule({ timers, fetchImpl }) {
     throw new Error(`unexpected require(${name})`)
   })
   const registered = new Map()
+  const metas = new Map()
   const ctx = {
     effect: run => { run() },
     locale: { register: () => ({ dispose() {} }) },
@@ -163,6 +164,7 @@ async function loadModule({ timers, fetchImpl }) {
       inject: (_name, run) => run(),
       register: (meta, component) => {
         registered.set(meta.name, component)
+        metas.set(meta.name, meta)
         return { dispose() {} }
       },
     },
@@ -174,9 +176,10 @@ async function loadModule({ timers, fetchImpl }) {
         },
       }),
     },
+    get: name => services[name],
   }
   module.apply(ctx)
-  return { runtime, registered, ctx }
+  return { runtime, registered, metas, ctx, module }
 }
 
 const immediateTimers = () => ({
@@ -955,4 +958,362 @@ test('P2-01 a pending poll cannot start while the login POST is in flight', asyn
   await flush()
   assert.match(flattenText(card.tree), /TEST-A/u)
   card.unmount()
+})
+
+// Per-plugin outbound proxy (`proxyUrl`). The editor lives in the Models
+// settings card beside SuperGrok sign-in, reads/writes the `llm-xai-oauth`
+// settings namespace through the Host Remote, and degrades to hidden when the
+// Host exposes no settings service.
+
+function findInput(tree) {
+  return visit(tree, node => node.type === 'input')[0]
+}
+
+function proxyBridge(options = {}) {
+  let revision = options.revision ?? 1
+  let current = { ...(options.initial ?? {}) }
+  let writable = options.writable ?? true
+  const namespace = options.namespace === undefined ? 'llm-xai-oauth' : options.namespace
+  const failMutation = options.failMutation
+  const descriptions = []
+  const mutations = []
+  const listeners = new Set()
+  return {
+    descriptions,
+    mutations,
+    listeners,
+    available: () => options.available ?? true,
+    async describe() {
+      descriptions.push(revision)
+      if (options.describeError) throw options.describeError
+      return {
+        ok: true,
+        value: {
+          writable,
+          namespaces: namespace === null ? [] : [{
+            ns: namespace,
+            revision,
+            value: { ...current },
+          }],
+        },
+      }
+    },
+    async mutate(ns, ops, expectedRevision) {
+      mutations.push({ ns, ops, revision: expectedRevision })
+      const failure = failMutation?.(ns, ops, expectedRevision)
+      if (failure) {
+        if (failure.conflict) {
+          revision = failure.conflict.revision ?? revision + 1
+          if (failure.conflict.value) current = { ...failure.conflict.value }
+          return { ok: false, error: { code: 'settings/conflict', message: failure.message ?? 'revision conflict' } }
+        }
+        return { ok: false, error: { code: failure.code ?? 'settings/refused', message: failure.message ?? 'refused' } }
+      }
+      revision = expectedRevision + 1
+      for (const op of ops) {
+        if (op.op === 'set' && op.path.length === 1 && op.path[0] === 'proxyUrl') {
+          current = { ...current, proxyUrl: op.value }
+        }
+      }
+      return { ok: true, value: { writable, namespaces: [{ ns, revision, value: { ...current } }] } }
+    },
+    subscribe(listener) {
+      listeners.add(listener)
+      return () => { listeners.delete(listener) }
+    },
+    emit(arg) {
+      for (const listener of [...listeners]) listener(arg)
+    },
+    setRemoteValue(value) {
+      current = { ...current, proxyUrl: value }
+    },
+  }
+}
+
+test('proxy setting loads, trims and saves through the settings namespace', async () => {
+  const timers = frozenTimers()
+  const { calls, fetchImpl } = controlledFetch()
+  const { runtime, registered } = await loadModule({ timers, fetchImpl })
+  const LoginCard = registered.get('settings.models.footer')
+  const settings = proxyBridge({ initial: { proxyUrl: 'http://127.0.0.1:7890' }, revision: 3 })
+  const view = runtime.mount(LoginCard, { t: key => key, settings })
+  await flush()
+  calls[0].resolve({ ok: true, json: async () => ({ phase: 'signed-out' }) })
+  await flush()
+
+  assert.match(flattenText(view.tree), /proxy-label/u)
+  const input = findInput(view.tree)
+  assert.notEqual(input, undefined)
+  assert.equal(input.props.disabled, false)
+  assert.equal(input.props.value, 'http://127.0.0.1:7890')
+  assert.equal(findButton(view.tree, value => value.includes('proxy-save')).props.disabled, true)
+
+  input.props.onChange({ target: { value: '  http://127.0.0.1:7897  ' } })
+  await flush()
+  const save = findButton(view.tree, value => value.includes('proxy-save'))
+  assert.equal(save.props.disabled, false)
+  await save.props.onClick()
+  await flush()
+
+  assert.equal(settings.mutations.length, 1)
+  assert.equal(settings.mutations[0].ns, 'llm-xai-oauth')
+  assert.equal(settings.mutations[0].revision, 3)
+  assert.deepEqual(settings.mutations[0].ops, [{ op: 'set', path: ['proxyUrl'], value: 'http://127.0.0.1:7897' }])
+  assert.equal(settings.descriptions.length, 2)
+  assert.equal(findInput(view.tree).props.value, 'http://127.0.0.1:7897')
+  assert.match(flattenText(view.tree), /proxy-saved/u)
+  assert.equal(findButton(view.tree, value => value.includes('proxy-save')).props.disabled, true)
+
+  // Clearing the field persists an empty value so the Host proxy environment
+  // can take over again.
+  findInput(view.tree).props.onChange({ target: { value: '   ' } })
+  await flush()
+  const saveCleared = findButton(view.tree, value => value.includes('proxy-save'))
+  assert.equal(saveCleared.props.disabled, false)
+  await saveCleared.props.onClick()
+  await flush()
+  assert.equal(settings.mutations.length, 2)
+  assert.deepEqual(settings.mutations[1].ops, [{ op: 'set', path: ['proxyUrl'], value: '' }])
+  assert.equal(findInput(view.tree).props.value, '')
+  view.unmount()
+  assert.equal(settings.listeners.size, 0, 'the document listener was not released on unmount')
+})
+
+test('proxy save refreshes the document and retries once after a revision conflict', async () => {
+  const timers = frozenTimers()
+  const { calls, fetchImpl } = controlledFetch()
+  const { runtime, registered } = await loadModule({ timers, fetchImpl })
+  const LoginCard = registered.get('settings.models.footer')
+  let conflicts = 1
+  const settings = proxyBridge({
+    initial: { proxyUrl: 'http://127.0.0.1:7890' },
+    revision: 5,
+    failMutation: () => {
+      if (conflicts > 0) {
+        conflicts -= 1
+        return { conflict: { revision: 6 } }
+      }
+      return undefined
+    },
+  })
+  const view = runtime.mount(LoginCard, { t: key => key, settings })
+  await flush()
+  calls[0].resolve({ ok: true, json: async () => ({ phase: 'signed-out' }) })
+  await flush()
+  findInput(view.tree).props.onChange({ target: { value: 'http://127.0.0.1:7897' } })
+  await flush()
+  await findButton(view.tree, value => value.includes('proxy-save')).props.onClick()
+  await flush()
+
+  assert.deepEqual(settings.mutations.map(call => call.revision), [5, 6])
+  assert.equal(settings.descriptions.length >= 2, true)
+  assert.equal(findInput(view.tree).props.value, 'http://127.0.0.1:7897')
+  assert.match(flattenText(view.tree), /proxy-saved/u)
+  assert.equal(flattenText(view.tree).includes('revision conflict'), false)
+  view.unmount()
+})
+
+test('proxy save stops after two conflicts and shows the host error', async () => {
+  const timers = frozenTimers()
+  const { calls, fetchImpl } = controlledFetch()
+  const { runtime, registered } = await loadModule({ timers, fetchImpl })
+  const LoginCard = registered.get('settings.models.footer')
+  const settings = proxyBridge({
+    initial: { proxyUrl: 'http://127.0.0.1:7890' },
+    revision: 2,
+    failMutation: () => ({ conflict: {} }),
+  })
+  const view = runtime.mount(LoginCard, { t: key => key, settings })
+  await flush()
+  calls[0].resolve({ ok: true, json: async () => ({ phase: 'signed-out' }) })
+  await flush()
+  findInput(view.tree).props.onChange({ target: { value: 'http://127.0.0.1:7897' } })
+  await flush()
+  await findButton(view.tree, value => value.includes('proxy-save')).props.onClick()
+  await flush()
+
+  assert.equal(settings.mutations.length, 2)
+  assert.deepEqual(settings.mutations.map(call => call.revision), [2, 3])
+  assert.match(flattenText(view.tree), /revision conflict/u)
+  assert.equal(flattenText(view.tree).includes('proxy-saved'), false)
+  // The user's edit is retained so it can be retried.
+  assert.equal(findInput(view.tree).props.value, 'http://127.0.0.1:7897')
+  view.unmount()
+})
+
+test('proxy editor is read-only when settings are locked or the namespace is missing, and hides without a bridge', async () => {
+  const timers = frozenTimers()
+  const { calls, fetchImpl } = controlledFetch()
+  const { runtime, registered } = await loadModule({ timers, fetchImpl })
+  const LoginCard = registered.get('settings.models.footer')
+
+  const readonly = proxyBridge({ initial: { proxyUrl: 'http://127.0.0.1:7890' }, writable: false })
+  const card = runtime.mount(LoginCard, { t: key => key, settings: readonly })
+  await flush()
+  calls[0].resolve({ ok: true, json: async () => ({ phase: 'signed-out' }) })
+  await flush()
+  assert.equal(findInput(card.tree).props.disabled, true)
+  assert.equal(findButton(card.tree, value => value.includes('proxy-save')).props.disabled, true)
+  assert.match(flattenText(card.tree), /proxy-readonly/u)
+  card.unmount()
+
+  const missing = proxyBridge({ namespace: null })
+  const second = runtime.mount(LoginCard, { t: key => key, settings: missing })
+  await flush()
+  calls.at(-1).resolve({ ok: true, json: async () => ({ phase: 'signed-out' }) })
+  await flush()
+  assert.equal(findInput(second.tree).props.disabled, true)
+  assert.match(flattenText(second.tree), /proxy-readonly/u)
+  second.unmount()
+
+  const hidden = proxyBridge({ available: false })
+  const third = runtime.mount(LoginCard, { t: key => key, settings: hidden })
+  await flush()
+  calls.at(-1).resolve({ ok: true, json: async () => ({ phase: 'signed-out' }) })
+  await flush()
+  assert.equal(findInput(third.tree), undefined)
+  assert.equal(flattenText(third.tree).includes('proxy-label'), false)
+  assert.equal(hidden.descriptions.length, 0)
+  assert.match(flattenText(third.tree), /sign-in/u, 'the account card must still work without settings')
+  third.unmount()
+})
+
+test('settings document events refresh a pristine proxy draft and preserve an in-progress edit', async () => {
+  const timers = frozenTimers()
+  const { calls, fetchImpl } = controlledFetch()
+  const { runtime, registered } = await loadModule({ timers, fetchImpl })
+  const LoginCard = registered.get('settings.models.footer')
+  const settings = proxyBridge({ initial: { proxyUrl: 'http://127.0.0.1:7890' }, revision: 1 })
+  const view = runtime.mount(LoginCard, { t: key => key, settings })
+  await flush()
+  calls[0].resolve({ ok: true, json: async () => ({ phase: 'signed-out' }) })
+  await flush()
+  assert.equal(findInput(view.tree).props.value, 'http://127.0.0.1:7890')
+  const described = settings.descriptions.length
+
+  settings.emit('other-plugin')
+  await flush()
+  assert.equal(settings.descriptions.length, described, 'another plugin namespace triggered a refresh')
+
+  settings.setRemoteValue('http://127.0.0.1:7897')
+  settings.emit('llm-xai-oauth')
+  await flush()
+  assert.equal(settings.descriptions.length, described + 1)
+  assert.equal(findInput(view.tree).props.value, 'http://127.0.0.1:7897')
+
+  findInput(view.tree).props.onChange({ target: { value: '  http://127.0.0.1:9999  ' } })
+  await flush()
+  settings.setRemoteValue('http://127.0.0.1:7898')
+  settings.emit({ ns: 'include:llm-xai-oauth' })
+  await flush()
+  assert.equal(settings.descriptions.length, described + 2)
+  assert.equal(findInput(view.tree).props.value, '  http://127.0.0.1:9999  ')
+
+  settings.emit()
+  await flush()
+  assert.equal(settings.descriptions.length, described + 3)
+  assert.equal(findInput(view.tree).props.value, '  http://127.0.0.1:9999  ')
+  view.unmount()
+  assert.equal(settings.listeners.size, 0)
+})
+
+test('client resolves the proxy settings service through ctx.get and forwards document events', async () => {
+  const timers = frozenTimers()
+  const { calls, fetchImpl } = controlledFetch()
+  const subscribed = []
+  let offCalls = 0
+  let describes = 0
+  const face = {
+    async describe() {
+      describes += 1
+      return {
+        ok: true,
+        value: { writable: true, namespaces: [{ ns: 'llm-xai-oauth', revision: 2, value: { proxyUrl: 'http://127.0.0.1:7890' } }] },
+      }
+    },
+    async mutate() { return { ok: true, value: {} } },
+  }
+  const remote = {
+    $on(event, listener) {
+      subscribed.push({ event, listener })
+      return () => { offCalls += 1 }
+    },
+  }
+  const { runtime, registered, metas, module } = await loadModule({
+    timers, fetchImpl, services: { 'remote.settings': face, remote },
+  })
+  assert.deepEqual(module.inject, ['slots', 'locale', 'modelDirectories'])
+  const meta = metas.get('settings.models.footer')
+  assert.equal(typeof meta.inject, 'function')
+  const injected = meta.inject()
+  const view = runtime.mount(registered.get('settings.models.footer'), { t: key => key, ...injected })
+  await flush()
+  calls[0].resolve({ ok: true, json: async () => ({ phase: 'signed-out' }) })
+  await flush()
+  assert.equal(describes, 1)
+  assert.equal(findInput(view.tree).props.value, 'http://127.0.0.1:7890')
+  assert.equal(subscribed.length, 1)
+  assert.equal(subscribed[0].event, 'settings/document-updated')
+  subscribed[0].listener('llm-xai-oauth')
+  await flush()
+  assert.equal(describes, 2)
+  view.unmount()
+  assert.equal(offCalls, 1)
+
+  // 0.4.x exposes the namespace service under the `remote:settings` key.
+  const fallback = await loadModule({ timers, fetchImpl, services: { 'remote:settings': face } })
+  const fallbackInjected = fallback.metas.get('settings.models.footer').inject()
+  assert.equal(fallbackInjected.settings.available(), true)
+  const envelope = await fallbackInjected.settings.describe()
+  assert.equal(envelope.ok, true)
+})
+
+test('without a Host settings service the proxy editor stays hidden', async () => {
+  const timers = frozenTimers()
+  const { calls, fetchImpl } = controlledFetch()
+  const { runtime, registered, metas } = await loadModule({ timers, fetchImpl, services: {} })
+  const injected = metas.get('settings.models.footer').inject()
+  assert.equal(injected.settings.available(), false)
+  const view = runtime.mount(registered.get('settings.models.footer'), { t: key => key, ...injected })
+  await flush()
+  calls[0].resolve({ ok: true, json: async () => ({ phase: 'signed-out' }) })
+  await flush()
+  assert.equal(findInput(view.tree), undefined)
+  assert.equal(flattenText(view.tree).includes('proxy-label'), false)
+  assert.match(flattenText(view.tree), /sign-in/u)
+  view.unmount()
+})
+
+test('proxy describe and mutate failures surface the host message instead of pretending to save', async () => {
+  const timers = frozenTimers()
+  const { calls, fetchImpl } = controlledFetch()
+  const { runtime, registered } = await loadModule({ timers, fetchImpl })
+  const LoginCard = registered.get('settings.models.footer')
+
+  const broken = proxyBridge({ describeError: new Error('describe offline') })
+  const first = runtime.mount(LoginCard, { t: key => key, settings: broken })
+  await flush()
+  calls[0].resolve({ ok: true, json: async () => ({ phase: 'signed-out' }) })
+  await flush()
+  assert.match(flattenText(first.tree), /describe offline/u)
+  assert.equal(findInput(first.tree).props.disabled, true)
+  first.unmount()
+
+  const failing = proxyBridge({
+    initial: { proxyUrl: 'http://127.0.0.1:7890' },
+    revision: 1,
+    failMutation: () => ({ code: 'settings/refused', message: 'refused by host' }),
+  })
+  const second = runtime.mount(LoginCard, { t: key => key, settings: failing })
+  await flush()
+  calls.at(-1).resolve({ ok: true, json: async () => ({ phase: 'signed-out' }) })
+  await flush()
+  findInput(second.tree).props.onChange({ target: { value: 'http://127.0.0.1:7897' } })
+  await flush()
+  await findButton(second.tree, value => value.includes('proxy-save')).props.onClick()
+  await flush()
+  assert.equal(failing.mutations.length, 2)
+  assert.match(flattenText(second.tree), /refused by host/u)
+  assert.equal(flattenText(second.tree).includes('proxy-saved'), false)
+  second.unmount()
 })

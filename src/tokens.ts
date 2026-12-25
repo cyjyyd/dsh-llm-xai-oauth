@@ -7,6 +7,12 @@ export interface OAuthConfig {
   authFile: string
   grokCliAuthFile: string
   configFile: string
+  /**
+   * Outbound proxy for OAuth HTTP calls. Unset/empty falls back to the ambient
+   * `HTTPS_PROXY` / `HTTP_PROXY` variables; `direct`, `none`, or `off` forces a
+   * direct connection.
+   */
+  proxy?: string
 }
 
 export type TokenSource = 'grok-bridge' | 'grok-cli' | 'discovered'

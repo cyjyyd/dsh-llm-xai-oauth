@@ -204,7 +204,7 @@ agent-default-model:
 
 DeepSeek 风格选择器里的 `max` 会映射成 `xhigh`。
 
-可选配置是 `baseURL`、`reasoningEffort`、`models` 和重试 / 空闲超时。它们写在 profile patch 里，和 dsh `0.2.x` 的其它设置同一处；字段是 volatile 的，改完不用重启，下一次请求再生效。
+可选配置是 `baseURL`、`proxyUrl`、`reasoningEffort`、`models` 和重试 / 空闲超时。它们写在 profile patch 里，和 dsh `0.2.x` 的其它设置同一处；字段是 volatile 的，改完不用重启，下一次请求再生效。Desktop / Web 上也可以在 **设置 → 模型** 的 SuperGrok 卡片里直接修改 `proxyUrl`。
 
 在 `0.6.0` 中，上下文窗口按来源区分：实时 `/models` 返回的 `context_window` 是服务声明的标准档，作为权威值，不会被更大的回退静默覆盖；显式配置的 `contextWindow` / `standardContextWindow` / `longContextWindow` 保留，且只有显式 `contextTier: "long"` opt-in 才启用 long 档。列表和配置都没有声明窗口时（包括未知/未列出的旧模型），使用保守的已知标准上限 256K 兜底（也是 harness 的通用默认），不再把未经可靠声明的 500K 当作已验证窗口。内置 500K/1M 仅作为 opt-in long 档的估计值记录，不是实时实测能力。不假定订阅代理提供长上下文或原生压缩端点。
 
@@ -233,7 +233,7 @@ journalctl --user -u dsh-llm-xai-oauth.service -n 50
 路径，且不会自动删除；请按
 [docs/manual-lock-recovery.md](https://github.com/cyjyyd/dsh-llm-xai-oauth/blob/3d7fbb076a331e7dd556f639205bb9e17a5b2a7d/docs/manual-lock-recovery.md) 人工恢复。自动崩溃恢复已延期到单独评审的改动。
 
-代理：`HTTPS_PROXY` / `HTTP_PROXY` 对登录、刷新、对话都生效。
+`proxyUrl` 只为本插件的 xAI 请求设置出站 HTTP(S) 代理（推理、实时模型目录、OAuth 登录 / 刷新和额度读取）。它优先于 `HTTPS_PROXY` / `HTTP_PROXY`；留空则回退到这些环境变量，填 `direct` / `none` / `off` 可强制直连。其它提供商仍按各自配置路由。
 
 ## 它不是什么
 
