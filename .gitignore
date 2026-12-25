@@ -10,3 +10,7 @@ coverage/
 # editor
 .vscode/
 .idea/
+
+# CI strict-host workspace and result receipts
+.ci-host/
+ci-strict-host-*.json
