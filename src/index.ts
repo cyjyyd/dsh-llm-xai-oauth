@@ -193,6 +193,13 @@ const DEFAULT_MODELS: XaiCatalogModel[] = [
 export interface Config {
   /** Subscription proxy used with OAuth (default cli-chat-proxy.grok.com/v1). */
   baseURL?: string
+  /**
+   * Outbound HTTP(S) proxy for this route's xAI calls (inference, OAuth token
+   * refresh/device login, live catalog, and credit reads). Empty falls back to
+   * `HTTPS_PROXY` / `HTTP_PROXY`; `direct`, `none`, or `off` forces a direct
+   * connection. Other providers are unaffected.
+   */
+  proxyUrl?: string
   /** Metered API fallback, unused while OAuth tokens exist. */
   apiBaseURL?: string
   clientVersion?: string
@@ -237,6 +244,7 @@ function live<S extends z>(schema: S): S {
 
 export const Config: z = z.object({
   baseURL: live(z.string()),
+  proxyUrl: live(z.string()),
   apiBaseURL: live(z.string()),
   clientVersion: live(z.string()),
   clientMode: live(z.string()),
@@ -298,6 +306,7 @@ export function plainConfig(config: Config): Config {
   }
   return {
     ...read('baseURL'),
+    ...read('proxyUrl'),
     ...read('apiBaseURL'),
     ...read('clientVersion'),
     ...read('clientMode'),
@@ -318,6 +327,9 @@ export function resolveAdapterOptions(config: Config): XaiConnectionOptions {
     baseURL: config.baseURL
       ?? environment.GROK_UPSTREAM_BASE
       ?? DEFAULT_UPSTREAM_BASE,
+    proxy: typeof config.proxyUrl === 'string' && config.proxyUrl.trim() !== ''
+      ? config.proxyUrl.trim()
+      : undefined,
     clientVersion: config.clientVersion ?? environment.GROK_CLIENT_VERSION ?? DEFAULT_CLIENT_VERSION,
     clientMode: config.clientMode ?? environment.GROK_CLIENT_MODE ?? DEFAULT_CLIENT_MODE,
     defaults: {
@@ -358,6 +370,9 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
     if (raw === lastRaw && lastGood !== undefined) return lastGood
     try {
       const next = resolveAdapterOptions(raw)
+      // OAuth calls (token refresh, device login) read this shared config
+      // object; keep its proxy in step with the live plugin settings.
+      oauth.proxy = next.proxy
       lastRaw = raw
       lastGood = next
       return next
@@ -388,6 +403,8 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
         candidate.accessToken,
         connection.clientVersion,
         connection.clientMode,
+        undefined,
+        connection.proxy,
       )
     },
   }).catch((error: unknown) => {
@@ -443,7 +460,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
         await ready
         const connection = options()
         const token = await resolveAccessToken()
-        const dispatcher = proxyDispatcher()
+        const dispatcher = proxyDispatcher(connection.proxy)
         const response = await undiciFetch(`${connection.baseURL.replace(/\/$/u, '')}/models`, {
           method: 'GET',
           headers: {
@@ -575,6 +592,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
       baseURL: connection.baseURL,
       clientVersion: connection.clientVersion,
       clientMode: connection.clientMode,
+      proxy: connection.proxy,
     }
   })
   ctx.effect(() => () => { account.dispose() }, 'llm-xai-oauth: account session')

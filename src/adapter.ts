@@ -66,6 +66,8 @@ export interface XaiCatalogModel {
 
 export interface XaiConnectionOptions {
   baseURL: string
+  /** Outbound proxy URL for this route; unset falls back to the environment. */
+  proxy?: string
   clientVersion: string
   clientMode: string
   defaults: RequestDefaults
@@ -897,7 +899,7 @@ export class XaiAdapter extends LlmAdapter {
         ? { 'x-deepseek-harness-session-id': String(options.sessionId) }
         : {},
     }
-    const dispatcher = proxyDispatcher()
+    const dispatcher = proxyDispatcher(connection.proxy)
     let response: Response
     try {
       response = await undiciFetch(`${connection.baseURL}/${backend === 'responses' ? 'responses' : 'chat/completions'}`, {

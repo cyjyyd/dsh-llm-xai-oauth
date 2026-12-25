@@ -113,6 +113,8 @@ export async function bootstrapXaiOAuth(
           candidate.accessToken,
           DEFAULT_CLIENT_VERSION,
           DEFAULT_CLIENT_MODE,
+          undefined,
+          config.proxy,
         )
       })
       try {

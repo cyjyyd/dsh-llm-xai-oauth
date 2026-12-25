@@ -52,6 +52,16 @@ window.__ModuleLoader__.load({
       'dock-label': 'SuperGrok credit remaining',
       'dock-sign-in': 'Sign in',
       'login-failed': 'Sign-in did not start. Try again.',
+      'proxy-label': 'Outbound proxy URL',
+      'proxy-placeholder': 'http://127.0.0.1:7897 (empty uses environment proxy)',
+      'proxy-desc': 'Used only by Grok / xAI requests. Enter direct to bypass any proxy.',
+      'proxy-save': 'Save',
+      'proxy-saving': 'Saving…',
+      'proxy-saved': 'Proxy setting saved',
+      'proxy-loading': 'Loading proxy setting…',
+      'proxy-readonly': 'Settings are read-only.',
+      'proxy-load-failed': 'Could not load proxy setting.',
+      'proxy-save-failed': 'Could not save proxy setting.',
     }
     const ZH = {
       title: 'SuperGrok',
@@ -98,6 +108,16 @@ window.__ModuleLoader__.load({
       'dock-label': 'SuperGrok 剩余额度',
       'dock-sign-in': '去登录',
       'login-failed': '登录没有开始，请重试。',
+      'proxy-label': '出站代理地址',
+      'proxy-placeholder': 'http://127.0.0.1:7897（留空则沿用环境变量代理）',
+      'proxy-desc': '仅 Grok / xAI 请求使用此代理；填写 direct 可强制直连。',
+      'proxy-save': '保存',
+      'proxy-saving': '正在保存…',
+      'proxy-saved': '代理设置已保存',
+      'proxy-loading': '正在读取代理设置…',
+      'proxy-readonly': '当前设置为只读。',
+      'proxy-load-failed': '无法读取代理设置。',
+      'proxy-save-failed': '无法保存代理设置。',
     }
 
     function accountUrl(path, query) {
@@ -108,6 +128,103 @@ window.__ModuleLoader__.load({
       if (typeof value !== 'number' || !Number.isFinite(value)) return ''
       const rounded = Math.round(value * 10) / 10
       return Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(1)
+    }
+
+    function errorMessage(error) {
+      if (error instanceof Error) return error.message
+      if (typeof error === 'string') return error
+      if (error && typeof error.message === 'string') return error.message
+      return ''
+    }
+
+    function unwrapSettingsEnvelope(result) {
+      if (result !== null && typeof result === 'object' && typeof result.ok === 'boolean') {
+        if (result.ok) return result.value
+        const message = result.error && typeof result.error.message === 'string' ? result.error.message : ''
+        const error = new Error(message || 'Settings request failed')
+        if (result.error && result.error.code) error.code = result.error.code
+        throw error
+      }
+      return result
+    }
+
+    function matchSettingsNamespace(namespaces) {
+      if (!Array.isArray(namespaces)) return undefined
+      return namespaces.find(item => item && item.ns === NS)
+        ?? namespaces.find(item => item && typeof item.ns === 'string' && item.ns.endsWith(`:${NS}`))
+    }
+
+    function matchesSettingsEvent(arg) {
+      if (arg === undefined || arg === null) return true
+      const ns = typeof arg === 'string'
+        ? arg
+        : arg && (typeof arg.ns === 'string' ? arg.ns : typeof arg.namespace === 'string' ? arg.namespace : undefined)
+      if (typeof ns !== 'string' || ns === '') return true
+      return ns === NS || ns.endsWith(`:${NS}`)
+    }
+
+    function isSettingsFace(value) {
+      return value !== null && typeof value === 'object'
+        && typeof value.describe === 'function' && typeof value.mutate === 'function'
+    }
+
+    function readSettingsFace(ctx) {
+      if (!ctx) return undefined
+      if (typeof ctx.get === 'function') {
+        for (const key of ['remote.settings', 'remote:settings']) {
+          let candidate
+          try { candidate = ctx.get(key) } catch { candidate = undefined }
+          if (isSettingsFace(candidate)) return candidate
+        }
+      }
+      try {
+        const direct = ctx.remote && ctx.remote.settings
+        if (isSettingsFace(direct)) return direct
+      } catch {}
+      return undefined
+    }
+
+    function createSettingsBridge(ctx) {
+      return {
+        available() {
+          return readSettingsFace(ctx) !== undefined
+        },
+        async describe() {
+          const face = readSettingsFace(ctx)
+          if (!face) throw new Error('Settings service is unavailable')
+          return face.describe()
+        },
+        async mutate(ns, ops, revision) {
+          const face = readSettingsFace(ctx)
+          if (!face) throw new Error('Settings service is unavailable')
+          return face.mutate(ns, ops, revision)
+        },
+        subscribe(listener) {
+          const disposers = []
+          let remote
+          try { remote = typeof ctx.get === 'function' ? ctx.get('remote') : undefined } catch { remote = undefined }
+          if (!remote) {
+            try { remote = ctx.remote } catch { remote = undefined }
+          }
+          if (remote && typeof remote.$on === 'function') {
+            try {
+              const off = remote.$on('settings/document-updated', listener)
+              if (typeof off === 'function') disposers.push(off)
+            } catch {}
+          }
+          if (typeof ctx.on === 'function') {
+            try {
+              const off = ctx.on('connection/reset', listener)
+              if (typeof off === 'function') disposers.push(off)
+            } catch {}
+          }
+          return () => {
+            for (const dispose of disposers.splice(0)) {
+              try { dispose() } catch {}
+            }
+          }
+        },
+      }
     }
 
     // One shared account snapshot per page. The Models card and the composer
@@ -335,9 +452,207 @@ window.__ModuleLoader__.load({
       }
     }
 
-    function LoginCard({ t }) {
+    // Per-plugin outbound proxy setting, stored in the `llm-xai-oauth` settings
+    // namespace and applied only to xAI traffic by the Host. The editor is
+    // optional: when the Host exposes no settings service the section is hidden
+    // and the rest of the card keeps working.
+    function useProxySettings(settings, t) {
+      const initiallyAvailable = Boolean(settings && (typeof settings.available !== 'function' || settings.available()))
+      const [draft, setDraftState] = useState('')
+      const [baseline, setBaselineState] = useState('')
+      const [writable, setWritableState] = useState(false)
+      const [loading, setLoadingState] = useState(initiallyAvailable)
+      const [saving, setSavingState] = useState(false)
+      const [loaded, setLoadedState] = useState(false)
+      const [status, setStatus] = useState(null)
+      const aliveRef = React.useRef(true)
+      const draftRef = React.useRef('')
+      const baselineRef = React.useRef('')
+      const metaRef = React.useRef({ ns: null, revision: null, writable: false })
+      const loadSeqRef = React.useRef(0)
+      const savingRef = React.useRef(false)
+      const loadRef = React.useRef(null)
+
+      useEffect(() => {
+        aliveRef.current = true
+        return () => { aliveRef.current = false }
+      }, [])
+
+      const updateDraft = value => {
+        draftRef.current = value
+        setDraftState(value)
+      }
+
+      loadRef.current = async () => {
+        if (!settings || (typeof settings.available === 'function' && !settings.available())) return
+        const sequence = ++loadSeqRef.current
+        try {
+          const documentView = unwrapSettingsEnvelope(await settings.describe())
+          if (!aliveRef.current || sequence !== loadSeqRef.current) return
+          const namespaceView = matchSettingsNamespace(documentView && documentView.namespaces)
+          const ns = namespaceView && typeof namespaceView.ns === 'string' ? namespaceView.ns : null
+          const revision = namespaceView && typeof namespaceView.revision === 'number' ? namespaceView.revision : null
+          const nextWritable = Boolean(documentView && documentView.writable === true && ns !== null && revision !== null)
+          metaRef.current = { ns, revision, writable: nextWritable }
+          const value = namespaceView && namespaceView.value && typeof namespaceView.value.proxyUrl === 'string'
+            ? namespaceView.value.proxyUrl
+            : ''
+          const previousBaseline = baselineRef.current
+          baselineRef.current = value
+          setBaselineState(value)
+          setWritableState(nextWritable)
+          if (draftRef.current === previousBaseline) {
+            draftRef.current = value
+            setDraftState(value)
+          }
+          setLoadedState(true)
+          setLoadingState(false)
+          setStatus(current => current && current.kind === 'load-error' ? null : current)
+        } catch (error) {
+          if (!aliveRef.current || sequence !== loadSeqRef.current) return
+          setLoadingState(false)
+          setStatus({ kind: 'load-error', message: errorMessage(error) || t('proxy-load-failed') })
+        }
+      }
+
+      useEffect(() => {
+        if (!settings) return undefined
+        if (typeof settings.available === 'function' && !settings.available()) return undefined
+        let disposed = false
+        const onEvent = arg => {
+          if (disposed || !matchesSettingsEvent(arg)) return
+          if (loadRef.current) loadRef.current()
+        }
+        let off
+        if (typeof settings.subscribe === 'function') {
+          try { off = settings.subscribe(onEvent) } catch { off = undefined }
+        }
+        if (loadRef.current) loadRef.current()
+        return () => {
+          disposed = true
+          if (typeof off === 'function') {
+            try { off() } catch {}
+          }
+        }
+      }, [settings])
+
+      const refresh = async () => {
+        if (loadRef.current) await loadRef.current()
+      }
+
+      const mutateWithRevisionRetry = async ops => {
+        let attempts = 0
+        while (attempts < 2) {
+          const meta = metaRef.current
+          if (!meta.writable || meta.ns === null || meta.revision === null) throw new Error(t('proxy-readonly'))
+          try {
+            const result = await settings.mutate(meta.ns, ops, meta.revision)
+            unwrapSettingsEnvelope(result)
+            metaRef.current = { ns: meta.ns, revision: meta.revision + 1, writable: meta.writable }
+            return
+          } catch (error) {
+            attempts += 1
+            if (attempts >= 2) throw error
+            await refresh()
+            if (!aliveRef.current) throw error
+            const next = metaRef.current
+            if (!next.writable || next.ns === null || next.revision === null) throw error
+          }
+        }
+      }
+
+      const save = async () => {
+        if (!settings || savingRef.current) return
+        const value = draftRef.current.trim()
+        if (value === baselineRef.current.trim()) return
+        if (!metaRef.current.writable || metaRef.current.ns === null || metaRef.current.revision === null) {
+          setStatus({ kind: 'error', message: t('proxy-readonly') })
+          return
+        }
+        savingRef.current = true
+        setSavingState(true)
+        setStatus({ kind: 'busy', message: t('proxy-saving') })
+        try {
+          await mutateWithRevisionRetry([{ op: 'set', path: ['proxyUrl'], value }])
+          if (!aliveRef.current) return
+          baselineRef.current = value
+          draftRef.current = value
+          setBaselineState(value)
+          setDraftState(value)
+          await refresh()
+          if (!aliveRef.current) return
+          setStatus({ kind: 'ok', message: t('proxy-saved') })
+        } catch (error) {
+          if (!aliveRef.current) return
+          setStatus({ kind: 'error', message: errorMessage(error) || t('proxy-save-failed') })
+          await refresh()
+        } finally {
+          savingRef.current = false
+          if (aliveRef.current) setSavingState(false)
+        }
+      }
+
+      return {
+        visible: initiallyAvailable,
+        draft,
+        baseline,
+        writable,
+        loading,
+        saving,
+        loaded,
+        dirty: draft.trim() !== baseline.trim(),
+        status,
+        setDraft: updateDraft,
+        save,
+      }
+    }
+
+    function renderProxySettings(t, proxy) {
+      if (!proxy.visible) return null
+      const locked = !proxy.writable || proxy.loading || proxy.saving
+      const saveDisabled = locked || !proxy.dirty
+      const status = proxy.status
+      const error = status && (status.kind === 'error' || status.kind === 'load-error')
+      const nodes = [
+        h('label', { key: 'label', htmlFor: 'llm-xai-oauth-proxy-url', style: { fontSize: 13, fontWeight: 600 } }, t('proxy-label')),
+        h('div', { key: 'row', style: { ...rowStyle(), alignItems: 'center', width: '100%' } }, [
+          h('input', {
+            key: 'input', id: 'llm-xai-oauth-proxy-url', type: 'text',
+            value: proxy.draft, placeholder: t('proxy-placeholder'), 'aria-label': t('proxy-label'),
+            disabled: locked, autoComplete: 'off', spellCheck: false,
+            onChange: event => proxy.setDraft(event.target.value),
+            onKeyDown: event => {
+              if (event.key === 'Enter' && !saveDisabled) {
+                if (typeof event.preventDefault === 'function') event.preventDefault()
+                proxy.save()
+              }
+            },
+            style: proxyInputStyle(),
+          }),
+          h('button', {
+            key: 'save', type: 'button', style: buttonStyle(true), disabled: saveDisabled,
+            onClick: () => proxy.save(),
+          }, proxy.saving ? t('proxy-saving') : t('proxy-save')),
+        ]),
+        h('p', { key: 'desc', style: proxyHintStyle() }, t('proxy-desc')),
+      ]
+      if (proxy.loading) nodes.push(h('p', { key: 'loading', style: proxyHintStyle() }, t('proxy-loading')))
+      if (!proxy.loading && proxy.loaded && !proxy.writable) {
+        nodes.push(h('p', { key: 'readonly', style: proxyHintStyle() }, t('proxy-readonly')))
+      }
+      if (status && status.message) {
+        nodes.push(h('p', {
+          key: 'status', role: error ? 'alert' : 'status',
+          style: { ...proxyHintStyle(), color: error ? 'var(--dsw-alias-label-error, #c0392b)' : 'var(--dsw-alias-label-secondary)' },
+        }, status.message))
+      }
+      return h('div', { key: 'proxy', style: proxyPanelStyle() }, nodes)
+    }
+
+    function LoginCard({ t, settings }) {
       const { status, busy, failed, post, retry } = useAccount(60000)
       const [copied, setCopied] = useState(false)
+      const proxy = useProxySettings(settings, t)
       const phase = status.phase || 'signed-out'
       // A failed read leaves the last snapshot for context, but a stale percentage
       // must never be rendered as the current one.
@@ -431,6 +746,8 @@ window.__ModuleLoader__.load({
           }, busy ? t('signing-in') : phase === 'error' || failed ? t('retry') : t('sign-in')),
         )
       }
+      const proxyNode = renderProxySettings(t, proxy)
+      if (proxyNode !== null) children.push(proxyNode)
       return h('section', { 'aria-label': t('title'), style: cardStyle() }, children)
     }
 
@@ -574,6 +891,24 @@ window.__ModuleLoader__.load({
     function rowStyle() {
       return { display: 'flex', gap: 8, flexWrap: 'wrap' }
     }
+    function proxyPanelStyle() {
+      return {
+        display: 'flex', flexDirection: 'column', alignItems: 'stretch', gap: 6,
+        width: '100%', boxSizing: 'border-box', marginTop: 6, paddingTop: 10,
+        borderTop: '0.5px solid var(--dsw-alias-border-l2)',
+      }
+    }
+    function proxyHintStyle() {
+      return { ...hintStyle(), fontSize: 12 }
+    }
+    function proxyInputStyle() {
+      return {
+        flex: '1 1 200px', minWidth: 0, boxSizing: 'border-box', padding: '6px 10px', borderRadius: 8,
+        border: '1px solid var(--dsw-alias-border-l2)',
+        background: 'var(--dsw-alias-bg-layer-1, var(--dsw-alias-bg-layer-2))',
+        color: 'var(--dsw-alias-label-primary)', font: 'inherit', fontSize: 13,
+      }
+    }
     function dockStyle(open) {
       return {
         display: 'inline-flex', alignItems: 'center', gap: 6, boxSizing: 'border-box',
@@ -619,9 +954,11 @@ window.__ModuleLoader__.load({
     return {
       inject: ['slots', 'locale', 'modelDirectories'],
       apply(ctx) {
+        const settings = createSettingsBridge(ctx)
         ctx.effect(() => ctx.locale.register(NS, { en: EN, zh: ZH }), 'llm-xai-oauth: dictionaries')
         ctx.slots.inject('settings.models.footer', () => ctx.slots.register({
           name: 'settings.models.footer', id: 'llm-xai-oauth-login', order: 20, locale: NS,
+          inject: () => ({ settings }),
         }, LoginCard))
         ctx.slots.inject('conversation.composer.dock', () => ctx.slots.register({
           name: 'conversation.composer.dock', id: 'llm-xai-oauth-quota', order: 30, locale: NS,

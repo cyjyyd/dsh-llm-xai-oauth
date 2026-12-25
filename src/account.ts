@@ -97,12 +97,26 @@ export interface AccountReader {
   open(url: string): Promise<boolean>
   /** Persist Grok as the harness default after a grant completes. */
   applyDefault(ctx: Context | undefined): Promise<unknown>
-  readCredits(baseURL: string, token: string, clientVersion: string, clientMode: string, signal?: AbortSignal): Promise<CreditSnapshot | null>
+  readCredits(
+    baseURL: string,
+    token: string,
+    clientVersion: string,
+    clientMode: string,
+    signal?: AbortSignal,
+    proxy?: string,
+  ): Promise<CreditSnapshot | null>
   /**
    * Same read, but reports whether the server accepted the credential even when
    * the quota payload is missing. Older scripted readers may omit it.
    */
-  readCreditsDetailed?(baseURL: string, token: string, clientVersion: string, clientMode: string, signal?: AbortSignal): Promise<CreditReadOutcome>
+  readCreditsDetailed?(
+    baseURL: string,
+    token: string,
+    clientVersion: string,
+    clientMode: string,
+    signal?: AbortSignal,
+    proxy?: string,
+  ): Promise<CreditReadOutcome>
 }
 
 export function liveAccountReader(): AccountReader {
@@ -114,10 +128,10 @@ export function liveAccountReader(): AccountReader {
     pollDevice: (config, device, signal) => pollDeviceAuth(config, device, signal),
     open: url => openBrowser(url),
     applyDefault: ctx => applyDshDefaultModel(ctx),
-    readCredits: (baseURL, token, clientVersion, clientMode, signal) =>
-      readCreditSnapshot(baseURL, token, clientVersion, clientMode, signal),
-    readCreditsDetailed: (baseURL, token, clientVersion, clientMode, signal) =>
-      readCreditsDetailed(baseURL, token, clientVersion, clientMode, signal),
+    readCredits: (baseURL, token, clientVersion, clientMode, signal, proxy) =>
+      readCreditSnapshot(baseURL, token, clientVersion, clientMode, signal, proxy),
+    readCreditsDetailed: (baseURL, token, clientVersion, clientMode, signal, proxy) =>
+      readCreditsDetailed(baseURL, token, clientVersion, clientMode, signal, proxy),
   }
 }
 
@@ -181,8 +195,9 @@ export async function readCreditsDetailed(
   clientVersion: string,
   clientMode: string,
   signal?: AbortSignal,
+  proxy?: string,
 ): Promise<CreditReadOutcome> {
-  const dispatcher = proxyDispatcher()
+  const dispatcher = proxyDispatcher(proxy)
   const headers = {
     authorization: `Bearer ${token}`,
     accept: 'application/json',
@@ -232,8 +247,9 @@ export async function readCreditSnapshot(
   clientVersion: string,
   clientMode: string,
   signal?: AbortSignal,
+  proxy?: string,
 ): Promise<CreditSnapshot | null> {
-  return (await readCreditsDetailed(baseURL, token, clientVersion, clientMode, signal)).snapshot
+  return (await readCreditsDetailed(baseURL, token, clientVersion, clientMode, signal, proxy)).snapshot
 }
 
 /**
@@ -249,8 +265,9 @@ export async function verifyAccessOnlyGrant(
   clientVersion: string,
   clientMode: string,
   signal?: AbortSignal,
+  proxy?: string,
 ): Promise<void> {
-  const outcome = await readCreditsDetailed(baseURL, token, clientVersion, clientMode, signal)
+  const outcome = await readCreditsDetailed(baseURL, token, clientVersion, clientMode, signal, proxy)
   if (!outcome.accepted) throw new Error('the xAI endpoint did not accept the saved access token')
 }
 
@@ -360,10 +377,21 @@ export class AccountSession {
   constructor(
     private readonly config: OAuthConfig,
     private readonly reader: AccountReader,
-    private readonly connection: () => { baseURL: string; clientVersion: string; clientMode: string },
+    private readonly connection: () => { baseURL: string; clientVersion: string; clientMode: string; proxy?: string },
     private readonly ctx: Context | undefined,
     private readonly clock: () => number = Date.now,
   ) {}
+
+  /**
+   * The OAuth config handed to the reader. The route's live proxy choice is
+   * layered over the session's config so login and refresh follow the same
+   * outbound path as inference and quota reads.
+   */
+  private readerConfig(): OAuthConfig {
+    const proxy = this.connection().proxy
+    if (proxy === undefined || proxy === this.config.proxy) return this.config
+    return { ...this.config, proxy }
+  }
 
   /**
    * The public state a passive poll may render without starting another read.
@@ -417,7 +445,7 @@ export class AccountSession {
   private async startLogin(openVerification: boolean, epoch: number): Promise<PublicAccountStatus> {
     this.stopPending()
     this.failure = undefined
-    const device = await this.reader.startDevice(this.config)
+    const device = await this.reader.startDevice(this.readerConfig())
     if (epoch !== this.loginEpoch) return this.view()
     const controller = new AbortController()
     const pending: PendingGrant = {
@@ -656,6 +684,7 @@ export class AccountSession {
           connection.clientVersion,
           connection.clientMode,
           signal,
+          connection.proxy,
         )
       }
       const snapshot = await this.reader.readCredits(
@@ -664,11 +693,12 @@ export class AccountSession {
         connection.clientVersion,
         connection.clientMode,
         signal,
+        connection.proxy,
       )
       return { snapshot, accepted: snapshot !== null }
     }
     try {
-      const token = await this.reader.accessToken(this.config, signal)
+      const token = await this.reader.accessToken(this.readerConfig(), signal)
       try {
         return { ...await read(token), token }
       } catch (error) {
@@ -676,7 +706,7 @@ export class AccountSession {
       }
       let refreshed: string
       try {
-        refreshed = await this.reader.refreshAfterUnauthorized(this.config, token, signal)
+        refreshed = await this.reader.refreshAfterUnauthorized(this.readerConfig(), token, signal)
       } catch (error) {
         // Keep the refusal context: the failed refresh alone would look like a
         // transport problem and wrongly preserve a verified claim.
@@ -703,7 +733,7 @@ export class AccountSession {
 
   private async watch(device: DeviceCode, pending: PendingGrant, signal: AbortSignal): Promise<void> {
     try {
-      const granted = await this.reader.pollDevice(this.config, device, signal)
+      const granted = await this.reader.pollDevice(this.readerConfig(), device, signal)
       if (signal.aborted || this.pending !== pending) return
       this.pending = undefined
       this.failure = undefined
@@ -740,7 +770,7 @@ export class AccountSession {
 
   private async loadTokens(): Promise<StoredTokens | null> {
     try {
-      const tokens = await this.reader.loadTokens(this.config)
+      const tokens = await this.reader.loadTokens(this.readerConfig())
       this.storeUnreadable = false
       return tokens
     } catch {
@@ -847,7 +877,7 @@ export class AccountSession {
       const controller = new AbortController()
       const timer = setTimeout(() => controller.abort(), CREDIT_READ_TIMEOUT_MS)
       try {
-        const token = await this.reader.accessToken(this.config, controller.signal)
+        const token = await this.reader.accessToken(this.readerConfig(), controller.signal)
         const latest = await this.loadTokens()
         if (epoch !== this.presenceEpoch || latest === null) return
         if (latest.accessToken !== token && latest.accessToken !== generation) return
@@ -947,7 +977,7 @@ export function publicLoginMessage(message: string): string {
 
 export function createAccountSession(
   ctx: Context | undefined,
-  connection: () => { baseURL: string; clientVersion: string; clientMode: string },
+  connection: () => { baseURL: string; clientVersion: string; clientMode: string; proxy?: string },
   reader: AccountReader = liveAccountReader(),
   clock: () => number = Date.now,
 ): AccountSession {

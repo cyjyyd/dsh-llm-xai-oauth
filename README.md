@@ -217,7 +217,7 @@ In the `0.6.0` candidate, the adapter follows each model's trusted catalog `api_
 
 `max` in a DeepSeek-style picker maps to `xhigh`.
 
-Optional plugin settings are `baseURL`, `reasoningEffort`, `models`, and the retry / idle timeout. They live in the profile patch, the same place every other dsh `0.2.x` setting lives, and a change reaches the next request without a restart because the fields are volatile.
+Optional plugin settings are `baseURL`, `proxyUrl`, `reasoningEffort`, `models`, and the retry / idle timeout. They live in the profile patch, the same place every other dsh `0.2.x` setting lives, and a change reaches the next request without a restart because the fields are volatile. On Desktop / Web, `proxyUrl` can also be edited directly in **Settings → Models** under the SuperGrok card.
 
 In `0.6.0`, context-window facts keep their provenance: a live `/models` `context_window` is the service's declared standard tier and is authoritative (it is not silently replaced by a larger fallback); an explicitly configured `contextWindow` / `standardContextWindow` / `longContextWindow` is preserved, and the long tier is only active with an explicit per-model `contextTier: "long"` opt-in. When neither a listing nor configuration declares a window (including unknown/unlisted old models), the route uses a conservative 256K standard upper-bound fallback (also the harness generic default) instead of claiming an unverified 500K window. The built-in 500K/1M long values are estimates recorded as opt-in long windows, not live-verified capabilities. No subscription-proxy long-context or native compaction endpoint is assumed.
 
@@ -247,7 +247,7 @@ it automatically; follow
 [docs/manual-lock-recovery.md](https://github.com/cyjyyd/dsh-llm-xai-oauth/blob/3d7fbb076a331e7dd556f639205bb9e17a5b2a7d/docs/manual-lock-recovery.md). Automatic crash
 recovery is deferred to a separately approved change.
 
-`HTTPS_PROXY` / `HTTP_PROXY` apply to login, refresh, and chat.
+`proxyUrl` sets an outbound HTTP(S) proxy for this plugin only (inference, live model catalog, OAuth login/refresh, and quota reads). It takes precedence over `HTTPS_PROXY` / `HTTP_PROXY`; leave it empty to fall back to those environment variables, or set `direct` / `none` / `off` to force a direct connection. Other providers keep their own routing.
 
 Override client / endpoints only when xAI changes them:
 
