@@ -37,7 +37,9 @@ profile 换成 `web` 或 `tui` 即可。**更新必须带 `@latest`。** 写成�
 
 ## 5 分钟配好
 
-下面默认你已经能运行 `dsh`（`npm i -g @deepseek-ai/dsh`，支持 `0.2.1-rc.2` 至 `0.2.1-rc.5`，`0.2.2-rc.1`、`0.2.2-rc.3`、`0.2.2-rc.5`，以及 `0.3.0-rc.1`、`0.3.0-rc.3`、`0.3.0-rc.4`；0.3.0 线需要 Node.js `^24.22.3 || >=26.13.1`，0.2.x 宿主仍支持 Node.js ≥ 22.19）。dsh `0.2.0` 与所有 `0.1.x` 已不再支持——它们的设置接口与消息结构在上游已移除。未经验证的预发布版会被拒绝。审计过程见[兼容性审计记录](https://github.com/cyjyyd/dsh-llm-xai-oauth/blob/main/docs/compatibility-audit-0.2.2-rc.1.md)，`0.3.0-rc.1` 的验证见 0.5.0 发布说明，`0.3.0-rc.3` 的验证见 0.5.1 发布说明，`0.3.0-rc.4` 的验证见 0.6.0 候选发布说明。
+下面默认你已经能运行 `dsh`（`npm i -g @deepseek-ai/dsh`，支持 `0.2.1-rc.2` 至 `0.2.1-rc.5`，`0.2.2-rc.1`、`0.2.2-rc.3`、`0.2.2-rc.5`，以及 `0.3.0-rc.1`、`0.3.0-rc.3`、`0.3.0-rc.4`、`0.3.0-rc.5`；0.3.0 线需要 Node.js `^24.22.3 || >=26.13.1`，0.2.x 宿主仍支持 Node.js ≥ 22.19）。dsh `0.2.0` 与所有 `0.1.x` 已不再支持——它们的设置接口与消息结构在上游已移除。未经验证的预发布版会被拒绝。审计过程见[兼容性审计记录](https://github.com/cyjyyd/dsh-llm-xai-oauth/blob/main/docs/compatibility-audit-0.2.2-rc.1.md)，`0.3.0-rc.1` 的验证见 0.5.0 发布说明，`0.3.0-rc.3` 的验证见 0.5.1 发布说明，`0.3.0-rc.4` 与 `0.3.0-rc.5` 的验证见 0.6.0 发布说明（[英文](docs/release-notes-0.6.0.md)、[中文](docs/release-notes-0.6.0.zh.md)）。
+
+`0.6.0` 候选在没有可信目录明确声明 `api_backend: "responses"` 时仍默认走 Chat Completions；Chat 用量按 inclusive 或 split 总量归并，矛盾或非法用量保守拒绝。这些路径仅有本地合成 fixture 与 loopback mock 验证，不代表真实 xAI 线协议、订阅计费或原生 Grok Build 等价性。`0.4.0-alpha.1` 不受支持；原生 Grok CLI 不是本插件的版本 gate。
 
 ### 1. 把插件装进 profile
 
@@ -192,7 +194,7 @@ agent-default-model:
 
 或启动参数 / TUI `/model`。启动时插件会用当前 token 打 `GET {baseURL}/models`，`/model` 列表以订阅实时目录为准（现在一般是 `grok-4.7` 带 xhigh、`grok-4.5` 到 high）。静态回退仍含 `grok-4.3`。
 
-在 `0.6.0-dev` 候选中，适配器按模型目录的 `api_backend` 选择线协议：`responses` 走 `POST /v1/responses`，在多轮工具调用中重放加密推理、函数调用和工具结果；`chat_completions` 或未提供/未知的值时保留现有 `POST /v1/chat/completions` 路径。Responses 路径仍是实验性的：目前只有本地合成回放证据，没有真实 Grok 或订阅代理验证，也不会对未知模型默认启用。
+在 `0.6.0` 候选中，适配器按可信目录声明的 `api_backend` 选择线协议：`responses` 走 `POST /v1/responses`，在多轮工具调用中重放加密推理、函数调用和工具结果；`chat_completions` 或未提供/未知的值时保留现有 `POST /v1/chat/completions` 路径。Responses 路径仍是实验性的：目前只有本地合成回放证据，没有真实 Grok 或订阅代理验证，也不会对未知模型默认启用。Chat Completions 用量接受 inclusive（`reasoning <= completion`）与 split（`total = prompt + completion + reasoning`）总量，reasoning 作为 output 子集归并不重复计费，矛盾或非法用量保守拒绝。
 
 | 模型 | 上下文 | 输出上限 | 思考强度 |
 | --- | --- | --- | --- |
@@ -204,9 +206,9 @@ DeepSeek 风格选择器里的 `max` 会映射成 `xhigh`。
 
 可选配置是 `baseURL`、`reasoningEffort`、`models` 和重试 / 空闲超时。它们写在 profile patch 里，和 dsh `0.2.x` 的其它设置同一处；字段是 volatile 的，改完不用重启，下一次请求再生效。
 
-在 `0.6.0-dev` 中，上下文窗口按来源区分：实时 `/models` 返回的 `context_window` 是服务声明的标准档，作为权威值，不会被更大的回退静默覆盖；显式配置的 `contextWindow` / `standardContextWindow` / `longContextWindow` 保留，且只有显式 `contextTier: "long"` opt-in 才启用 long 档。列表和配置都没有声明窗口时（包括未知/未列出的旧模型），使用保守的已知标准上限 256K 兜底（也是 harness 的通用默认），不再把未经可靠声明的 500K 当作已验证窗口。内置 500K/1M 仅作为 opt-in long 档的估计值记录，不是实时实测能力。不假定订阅代理提供长上下文或原生压缩端点。
+在 `0.6.0` 中，上下文窗口按来源区分：实时 `/models` 返回的 `context_window` 是服务声明的标准档，作为权威值，不会被更大的回退静默覆盖；显式配置的 `contextWindow` / `standardContextWindow` / `longContextWindow` 保留，且只有显式 `contextTier: "long"` opt-in 才启用 long 档。列表和配置都没有声明窗口时（包括未知/未列出的旧模型），使用保守的已知标准上限 256K 兜底（也是 harness 的通用默认），不再把未经可靠声明的 500K 当作已验证窗口。内置 500K/1M 仅作为 opt-in long 档的估计值记录，不是实时实测能力。不假定订阅代理提供长上下文或原生压缩端点。
 
-超长 SuperGrok 会话会把所选窗口填满，下一轮 `max_tokens` 装不下时代理常回笼统的 HTTP 400 `INVALID_REQUEST`。从 0.1.3 起，适配器用上一轮用量推算下一次 prompt；剩余上下文装不下请求的补全时，会抛 `CONTEXT_WINDOW_EXCEEDED`，让 harness 走溢出压缩再试。从 `0.6.0-dev` 起，尚无可靠样本时也会用当前请求估算（含保守的本地图像估算），样本按会话、账户不可逆指纹、模型、后端、上下文窗口与显式上下文档位隔离，带 30 分钟有界 TTL 与显式清理。作用域在实际请求 attempt 发出时冻结：流式过程中切换 catalogue 不会把旧请求样本记入新作用域，pre-output 401/403 的新 attempt 重新读取实际 token 与当前作用域且不扩大 refresh。压缩 / 标题请求仍会发出并把 `max_tokens` 钳到剩余窗口，且不覆盖正式样本。工具结果必须与原 `call_id` 一一对应；不同 canonical 工具调用共用同一个 `call_id` 时会在完成可执行工具或成功 `tool-calls` finish 前以 `MALFORMED_RESPONSE` 失败关闭（同一 item/index 的重复事件仍合法幂等）。已开始输出的回复不会自动刷新或重放。
+超长 SuperGrok 会话会把所选窗口填满，下一轮 `max_tokens` 装不下时代理常回笼统的 HTTP 400 `INVALID_REQUEST`。从 0.1.3 起，适配器用上一轮用量推算下一次 prompt；剩余上下文装不下请求的补全时，会抛 `CONTEXT_WINDOW_EXCEEDED`，让 harness 走溢出压缩再试。从 `0.6.0` 起，尚无可靠样本时也会用当前请求估算（含保守的本地图像估算），样本按会话、账户不可逆指纹、模型、后端、上下文窗口与显式上下文档位隔离，带 30 分钟有界 TTL 与显式清理。作用域在实际请求 attempt 发出时冻结：流式过程中切换 catalogue 不会把旧请求样本记入新作用域，pre-output 401/403 的新 attempt 重新读取实际 token 与当前作用域且不扩大 refresh。压缩 / 标题请求仍会发出并把 `max_tokens` 钳到剩余窗口，且不覆盖正式样本。工具结果必须与原 `call_id` 一一对应；不同 canonical 工具调用共用同一个 `call_id` 时会在完成可执行工具或成功 `tool-calls` finish 前以 `MALFORMED_RESPONSE` 失败关闭（同一 item/index 的重复事件仍合法幂等）。已开始输出的回复不会自动刷新或重放。
 
 ## 401 / 过期排查
 
