@@ -11,8 +11,9 @@
  */
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, writeFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import process from 'node:process'
 
 export const HOST_PINS = {
@@ -43,40 +44,45 @@ function npm(args, options = {}) {
   if (result.status !== 0) throw new Error(`npm ${args.join(' ')} exited ${result.status}`)
 }
 
-const args = parseArgs(process.argv.slice(2))
-const version = args.version
-const pin = HOST_PINS[version]
-if (!pin) { console.error(`unsupported Host version: ${version}`); process.exit(2) }
-const dir = resolve(args.dir ?? '.ci-host')
-const dshPkg = join(dir, 'node_modules', '@deepseek-ai', 'dsh', 'package.json')
-const lockPath = join(dir, 'package-lock.json')
-let reused = false
-if (existsSync(dshPkg) && existsSync(lockPath)) {
-  try {
-    const pkg = JSON.parse(readFileSync(dshPkg, 'utf8'))
-    const lock = JSON.parse(readFileSync(lockPath, 'utf8'))
-    const entry = lock.packages?.['node_modules/@deepseek-ai/dsh']
-    if (pkg.version === version && SHA(dshPkg) === pin.pkgSha256 && entry?.integrity === pin.integrity) reused = true
-  } catch { /* reinstall */ }
+function main() {
+  const args = parseArgs(process.argv.slice(2))
+  const version = args.version
+  const pin = HOST_PINS[version]
+  if (!pin) { console.error(`unsupported Host version: ${version}`); process.exit(2) }
+  const dir = resolve(args.dir ?? '.ci-host')
+  const dshPkg = join(dir, 'node_modules', '@deepseek-ai', 'dsh', 'package.json')
+  const lockPath = join(dir, 'package-lock.json')
+  let reused = false
+  if (existsSync(dshPkg) && existsSync(lockPath)) {
+    try {
+      const pkg = JSON.parse(readFileSync(dshPkg, 'utf8'))
+      const lock = JSON.parse(readFileSync(lockPath, 'utf8'))
+      const entry = lock.packages?.['node_modules/@deepseek-ai/dsh']
+      if (pkg.version === version && SHA(dshPkg) === pin.pkgSha256 && entry?.integrity === pin.integrity) reused = true
+    } catch { /* reinstall */ }
+  }
+  if (!reused) {
+    mkdirSync(dir, { recursive: true })
+    writeFileSync(join(dir, 'package.json'), `${JSON.stringify({
+      name: `oauth-strict-host-${version.replace(/[^0-9a-z]+/giu, '-')}`,
+      private: true,
+      dependencies: { '@deepseek-ai/dsh': version },
+    }, null, 2)}\n`)
+    npm(['install', '--no-audit', '--no-fund', '--ignore-scripts'], { cwd: dir })
+  }
+  if (!existsSync(dshPkg)) throw new Error(`missing ${dshPkg}`)
+  const installedPkg = JSON.parse(readFileSync(dshPkg, 'utf8'))
+  const pkgSha = SHA(dshPkg)
+  const lock = JSON.parse(readFileSync(lockPath, 'utf8'))
+  const entry = lock.packages?.['node_modules/@deepseek-ai/dsh']
+  const problems = []
+  if (installedPkg.version !== version) problems.push(`version ${installedPkg.version} != ${version}`)
+  if (pkgSha !== pin.pkgSha256) problems.push(`package.json sha256 ${pkgSha} != ${pin.pkgSha256}`)
+  if (entry?.integrity !== pin.integrity) problems.push(`lock integrity ${entry?.integrity} != ${pin.integrity}`)
+  if (entry?.version !== version) problems.push(`lock version ${entry?.version} != ${version}`)
+  if (problems.length > 0) { console.error(JSON.stringify({ status: 'FAIL', version, dir, problems }, null, 2)); process.exit(1) }
+  console.log(JSON.stringify({ status: 'PASS', version, dir, reused, rootIntegrity: pin.integrity, rootSha1: pin.sha1, packageJsonSha256: pkgSha }, null, 2))
 }
-if (!reused) {
-  mkdirSync(dir, { recursive: true })
-  writeFileSync(join(dir, 'package.json'), `${JSON.stringify({
-    name: `oauth-strict-host-${version.replace(/[^0-9a-z]+/giu, '-')}`,
-    private: true,
-    dependencies: { '@deepseek-ai/dsh': version },
-  }, null, 2)}\n`)
-  npm(['install', '--no-audit', '--no-fund', '--ignore-scripts'], { cwd: dir })
-}
-if (!existsSync(dshPkg)) throw new Error(`missing ${dshPkg}`)
-const installedPkg = JSON.parse(readFileSync(dshPkg, 'utf8'))
-const pkgSha = SHA(dshPkg)
-const lock = JSON.parse(readFileSync(lockPath, 'utf8'))
-const entry = lock.packages?.['node_modules/@deepseek-ai/dsh']
-const problems = []
-if (installedPkg.version !== version) problems.push(`version ${installedPkg.version} != ${version}`)
-if (pkgSha !== pin.pkgSha256) problems.push(`package.json sha256 ${pkgSha} != ${pin.pkgSha256}`)
-if (entry?.integrity !== pin.integrity) problems.push(`lock integrity ${entry?.integrity} != ${pin.integrity}`)
-if (entry?.version !== version) problems.push(`lock version ${entry?.version} != ${version}`)
-if (problems.length > 0) { console.error(JSON.stringify({ status: 'FAIL', version, dir, problems }, null, 2)); process.exit(1) }
-console.log(JSON.stringify({ status: 'PASS', version, dir, reused, rootIntegrity: pin.integrity, rootSha1: pin.sha1, packageJsonSha256: pkgSha }, null, 2))
+let isMain = false
+try { isMain = realpathSync(fileURLToPath(import.meta.url)) === realpathSync(process.argv[1]) } catch { isMain = false }
+if (isMain) main()
