@@ -42,12 +42,12 @@ Swap `headless` for `web` or `tui`. **Updates must use `@latest`.** A bare
 ## Setup in five minutes
 
 You need Node.js ≥ 22.19 on the 0.2.x line; DSH `0.3.0` requires Node.js `^24.22.3 || >=26.13.1`. Install the DeepSeek Harness CLI (`npm i -g @deepseek-ai/dsh`).
-Supported on `0.2.1-rc.2` through `0.2.1-rc.5`, on `0.2.2-rc.1`, `0.2.2-rc.3` and `0.2.2-rc.5`, and on `0.3.0-rc.1`, `0.3.0-rc.3`, `0.3.0-rc.4` and `0.3.0-rc.5` — the 0.2.2 line is what the
+Supported on `0.2.1-rc.2` through `0.2.1-rc.5`, on `0.2.2-rc.1`, `0.2.2-rc.3` and `0.2.2-rc.5`, and on `0.3.0-rc.1`, `0.3.0-rc.3`, `0.3.0-rc.4`, `0.3.0-rc.5` and the exact `0.4.0-rc.1` candidate target — the 0.2.2 line is what the
 Windows and macOS desktop builds shipped before 0.3.0. dsh `0.2.0` and every `0.1.x` release have been dropped: their settings API and message shapes are gone upstream.
 Prereleases of a supported line that were never verified are rejected. See the
 [compatibility audit](https://github.com/cyjyyd/dsh-llm-xai-oauth/blob/main/docs/compatibility-audit-0.2.2-rc.1.md), the 0.5.0 release notes for the `0.3.0-rc.1` validation, the 0.5.1 release notes for the `0.3.0-rc.3` validation, and the 0.6.0 release notes for the `0.3.0-rc.4` and `0.3.0-rc.5` validations ([English](docs/release-notes-0.6.0.md), [中文](docs/release-notes-0.6.0.zh.md)).
 
-The `0.6.0` candidate keeps Chat Completions as the default unless a trusted catalog entry explicitly declares `api_backend: "responses"`; Chat usage percentages are normalized as inclusive or split totals, and contradictory or malformed usage is rejected. These paths are verified with local synthetic fixtures and loopback mocks only — not real xAI wire, subscription-billing, or native Grok Build equivalence. `0.4.0-alpha.1` is not supported; the native Grok CLI is not a version gate for this plugin.
+Published stable is `0.6.0`; this `0.6.1` candidate (unpublished) adds the exact `0.4.0-rc.1` Host target without widening to any other `0.4.x`. The `0.6.1` candidate keeps Chat Completions as the default unless a trusted catalog entry explicitly declares `api_backend: "responses"`; Chat usage percentages are normalized as inclusive or split totals, and contradictory or malformed usage is rejected. These paths are verified with local synthetic fixtures and loopback mocks only — not real xAI wire, subscription-billing, or native Grok Build equivalence. `0.4.0-alpha.1` is not supported; the native Grok CLI is not a version gate for this plugin.
 
 ### 1. Add the plugin to a profile
 
