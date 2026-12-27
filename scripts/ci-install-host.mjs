@@ -2,7 +2,7 @@
 /**
  * Install the exact pinned @deepseek-ai/dsh Host tree for a CI strict-host leg.
  *
- * Usage: node scripts/ci-install-host.mjs --version <0.3.0-rc.4|0.3.0-rc.5> --dir <dir>
+ * Usage: node scripts/ci-install-host.mjs --version <0.3.0-rc.4|0.3.0-rc.5|0.4.0-rc.1> --dir <dir>
  *
  * The registry tarball is bound by the lock entry's sha512 integrity (which
  * npm verifies) and the installed Host package.json SHA-256 and family
@@ -26,6 +26,11 @@ export const HOST_PINS = {
     sha1: '53759ab96cf5b5e14112cf0b37bb887a01b6ba3b',
     integrity: 'sha512-EhmlJGikusfAdsk1JNXL6xZB56KL534ABYAzPFAX+/iRoiJuWrFE1ODtIp3goasOMCK6bVOShf0CNhHvO3K85g==',
     pkgSha256: 'fe1647c581a684e0ed0ae5b7ac223965cf57720957a98107286a88c3d83a6399',
+  },
+  '0.4.0-rc.1': {
+    sha1: '2475e5f02b71d56bdaa28451397114878433368e',
+    integrity: 'sha512-Z255EeeCHrUA7b/4Wp2nR0NvlpqN/rG2Yd3Axci4/7ddnvGd/gsjLcnGjVSIEDp07eav5ZRci3g16hSOmHbJfQ==',
+    pkgSha256: 'fdcd0d4f848f3e881926104cfafecf4a818fdff482eb9a8ac1bcbfaef5d5c5e8',
   },
 }
 const SHA = file => createHash('sha256').update(readFileSync(file)).digest('hex')

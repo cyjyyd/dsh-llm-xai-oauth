@@ -21,14 +21,16 @@ jobs:
       - run: npm test
   strict-host:
     # Targeted regression matrix: the existing rc.1 devDependency legs above
-    # stay as the comparison; these four legs overlay the pinned rc.4/rc.5
-    # family and boot the real unmodified Host from the exact official tarball.
+    # stay as the comparison; these legs overlay the pinned rc.4/rc.5 family and
+    # the exact rc.1 candidate target, then boot the real unmodified Host from
+    # the exact official tarball. The rc.1 candidate leg is bound to its
+    # published-sha256 artifact and strictly installed through dsh plugin add.
     name: strict-host (${{ matrix.dsh }}, ${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
-        dsh: [0.3.0-rc.4, 0.3.0-rc.5]
+        dsh: [0.3.0-rc.4, 0.3.0-rc.5, 0.4.0-rc.1]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -47,8 +49,17 @@ jobs:
         run: npm test
       - name: Install exact ${{ matrix.dsh }} Host tree
         run: node scripts/ci-install-host.mjs --version ${{ matrix.dsh }} --dir .ci-host
+      - name: Install pnpm@11.21.0 for dsh plugin add
+        run: npm install -g pnpm@11.21.0 --no-audit --no-fund
       - name: Verify strict Host gate and packed real-entry smoke
-        run: node scripts/ci-strict-host.mjs --version ${{ matrix.dsh }} --host-dir .ci-host --json-out ci-strict-host-${{ matrix.dsh }}-${{ matrix.os }}.json
+        shell: bash
+        run: |
+          set -euo pipefail
+          args=(--version "${{ matrix.dsh }}" --host-dir .ci-host --json-out "ci-strict-host-${{ matrix.dsh }}-${{ matrix.os }}.json")
+          if [ "${{ matrix.dsh }}" = "0.4.0-rc.1" ]; then
+            args+=(--expected-plugin-sha256 b3da272626758d85d8fcfd35a3737278726cff602256fdd2511a2af12696b9a0)
+          fi
+          node scripts/ci-strict-host.mjs "${args[@]}"
       - name: Show strict Host result
         if: always()
         run: cat ci-strict-host-${{ matrix.dsh }}-${{ matrix.os }}.json
