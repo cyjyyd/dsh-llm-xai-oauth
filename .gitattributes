@@ -1,0 +1,8 @@
+# Keep source, documentation, license and packable bytes identical on every checkout OS.
+* text=auto eol=lf
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.webp binary
+*.ico binary

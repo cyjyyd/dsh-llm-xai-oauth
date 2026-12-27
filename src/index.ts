@@ -15,8 +15,10 @@ import z from '@deepseek-ai/schemastery'
 import { LlmError, resolveRetryPolicy, RetryPolicySchema } from '@deepseek-ai/dsh-llm'
 import type { RetryPolicyConfig } from '@deepseek-ai/dsh-llm'
 import { deepEqualJson } from './dsh-compat.js'
+import { isPermanentRefreshRejection } from './errors.js'
 import { MAX_TIMER_DELAY_MS } from '@deepseek-ai/dsh-timeout'
 import {
+  DEFAULT_CATALOG_READY_TIMEOUT_MS,
   DEFAULT_CONTEXT_WINDOW,
   DEFAULT_MAX_TOKENS,
   DEFAULT_STREAM_IDLE_TIMEOUT_MS,
@@ -24,8 +26,8 @@ import {
   catalogModelFromListing,
   mergeXaiCatalog,
 } from './adapter.js'
-import type { XaiCatalogModel, XaiConnectionOptions } from './adapter.js'
-import { createAccountSession } from './account.js'
+import type { CatalogWaitOutcome, XaiCatalogModel, XaiConnectionOptions } from './adapter.js'
+import { createAccountSession, verifyAccessOnlyGrant } from './account.js'
 import type { AccountSession, PublicAccountStatus } from './account.js'
 import { bootstrapXaiOAuth } from './bootstrap.js'
 import {
@@ -36,20 +38,63 @@ import {
   defaultOAuthConfig,
   getAccessToken,
   refreshAccessTokenAfterUnauthorized,
+  refreshStoredTokens,
   proxyDispatcher,
 } from './oauth.js'
 import type { XaiReasoningEffort } from './serialize.js'
 import { fetch as undiciFetch } from 'undici'
 
-function credentialFailureCode(error: unknown): 'MISSING_CREDENTIAL' | 'AUTH' | 'SERVER' {
+type CredentialFailureCode = 'MISSING_CREDENTIAL' | 'AUTH' | 'RATE_LIMIT' | 'SERVER'
+
+/**
+ * Map a credential failure onto the host's stable codes.
+ *
+ * A permanent refresh rejection is AUTH. A 5xx is SERVER, and a 429 is
+ * RATE_LIMIT (not AUTH): the token endpoint rate-limiting a refresh says
+ * nothing about whether the credential is valid, and its own `Retry-After`
+ * hint is preserved below instead of being dropped.
+ */
+export function credentialFailureCode(error: unknown): CredentialFailureCode {
+  // Guard the mapper itself: null/undefined and primitives have no fields, and
+  // asking for them must classify as a server/unknown failure, not throw.
+  if (typeof error !== 'object' || error === null) return 'SERVER'
+  if (isPermanentRefreshRejection(error)) return 'AUTH'
+  const typed = error as { stage?: unknown; status?: unknown; code?: unknown; name?: unknown }
+  const status = typeof typed.status === 'number' ? typed.status : undefined
+  const code = typeof typed.code === 'string' ? typed.code : ''
+  if (/^(?:ECONNRESET|ETIMEDOUT|ECONNREFUSED|UND_ERR_)/u.test(code)) return 'SERVER'
+  if (status !== undefined) {
+    if (status >= 500) return 'SERVER'
+    if (status === 429) return 'RATE_LIMIT'
+    if (status >= 400 && typed.stage === 'refresh') return 'AUTH'
+  }
+  if (typed.stage === 'refresh') return 'AUTH'
   const message = error instanceof Error ? error.message : String(error)
   if (/no refresh_token|expired or unverified|not configured|re-run/u.test(message)) return 'MISSING_CREDENTIAL'
-  if (/\b(?:503|502|504|429|ECONN|ETIMED|fetch failed|network)\b/iu.test(message)) return 'SERVER'
-  return 'AUTH'
+  return 'SERVER'
 }
 
-export { XaiAdapter, catalogModelFromListing, explicitResetAtMs, mergeXaiCatalog, providerRetryAfterMs } from './adapter.js'
-export type { XaiAdapterOptions, XaiCatalogModel, XaiConnectionOptions } from './adapter.js'
+/** Facts the host contract accepts, only when the provider stated them. */
+function credentialFailureOptions(error: unknown): { status?: number; providerRetryAfterMs?: number } {
+  if (typeof error !== 'object' || error === null) return {}
+  const typed = error as { status?: unknown; providerRetryAfterMs?: unknown }
+  return {
+    ...typeof typed.status === 'number' ? { status: typed.status } : {},
+    ...typeof typed.providerRetryAfterMs === 'number' && typed.providerRetryAfterMs > 0
+      ? { providerRetryAfterMs: typed.providerRetryAfterMs }
+      : {},
+  }
+}
+
+export {
+  DEFAULT_CATALOG_READY_TIMEOUT_MS,
+  XaiAdapter,
+  catalogModelFromListing,
+  explicitResetAtMs,
+  mergeXaiCatalog,
+  providerRetryAfterMs,
+} from './adapter.js'
+export type { CatalogWaitOutcome, CatalogWaitStatus, ModelRouteDecision, XaiAdapterOptions, XaiCatalogModel, XaiConnectionOptions } from './adapter.js'
 export {
   estimateRequestTokens,
   projectPromptTokens,
@@ -103,8 +148,11 @@ const DEFAULT_MODELS: XaiCatalogModel[] = [
   {
     id: 'grok-4.7',
     name: 'Grok 4.7',
-    // Declared so the route never falls back to the harness default window.
-    contextWindow: 500_000,
+    // Conservative known standard fallback; the 500K long window is only an
+    // explicit opt-in estimate, not a measured subscription capability.
+    contextWindow: DEFAULT_CONTEXT_WINDOW,
+    standardContextWindow: DEFAULT_CONTEXT_WINDOW,
+    longContextWindow: 500_000,
     maxTokens: 64_000,
     inputModalities: ['text', 'image'],
     reasoningEfforts: ['off', 'low', 'medium', 'high', 'xhigh'],
@@ -113,7 +161,9 @@ const DEFAULT_MODELS: XaiCatalogModel[] = [
   {
     id: 'grok-4.6',
     name: 'Grok 4.6',
-    contextWindow: 500_000,
+    contextWindow: DEFAULT_CONTEXT_WINDOW,
+    standardContextWindow: DEFAULT_CONTEXT_WINDOW,
+    longContextWindow: 500_000,
     maxTokens: 64_000,
     inputModalities: ['text', 'image'],
     reasoningEfforts: ['off', 'low', 'medium', 'high', 'xhigh'],
@@ -121,7 +171,9 @@ const DEFAULT_MODELS: XaiCatalogModel[] = [
   {
     id: 'grok-4.5',
     name: 'Grok 4.5',
-    contextWindow: 500_000,
+    contextWindow: DEFAULT_CONTEXT_WINDOW,
+    standardContextWindow: DEFAULT_CONTEXT_WINDOW,
+    longContextWindow: 500_000,
     maxTokens: 64_000,
     inputModalities: ['text', 'image'],
     reasoningEfforts: ['off', 'low', 'medium', 'high'],
@@ -129,7 +181,9 @@ const DEFAULT_MODELS: XaiCatalogModel[] = [
   {
     id: 'grok-4.3',
     name: 'Grok 4.3',
-    contextWindow: 1_000_000,
+    contextWindow: DEFAULT_CONTEXT_WINDOW,
+    standardContextWindow: DEFAULT_CONTEXT_WINDOW,
+    longContextWindow: 1_000_000,
     maxTokens: 30_000,
     inputModalities: ['text', 'image'],
     reasoningEfforts: ['off', 'low', 'medium', 'high'],
@@ -148,6 +202,8 @@ export interface Config {
   defaultContextWindow?: number
   models?: XaiCatalogModel[]
   streamIdleTimeoutMs?: number
+  /** Bounded wait for the startup live catalog on the first model request. */
+  catalogReadyTimeoutMs?: number
   retryPolicy?: RetryPolicyConfig
 }
 
@@ -156,9 +212,13 @@ const catalogModel = z.object({
   name: z.string(),
   description: z.string(),
   contextWindow: z.number().step(1).min(1),
+  standardContextWindow: z.number().step(1).min(1),
+  longContextWindow: z.number().step(1).min(1),
+  contextTier: z.union(['standard', 'long']),
   maxTokens: z.number().step(1).min(1),
   inputModalities: z.array(z.union(['text', 'image'])),
   reasoningEfforts: z.array(z.union(['off', 'low', 'medium', 'high', 'xhigh'])),
+  apiBackend: z.union(['responses', 'chat_completions']),
 })
 
 /**
@@ -185,6 +245,7 @@ export const Config: z = z.object({
   defaultContextWindow: live(z.number().step(1).min(1).default(DEFAULT_CONTEXT_WINDOW)),
   models: live(z.array(catalogModel)),
   streamIdleTimeoutMs: live(z.number().min(Number.MIN_VALUE).max(MAX_TIMER_DELAY_MS).default(DEFAULT_STREAM_IDLE_TIMEOUT_MS)),
+  catalogReadyTimeoutMs: live(z.number().step(1).min(1).max(MAX_TIMER_DELAY_MS).default(DEFAULT_CATALOG_READY_TIMEOUT_MS)),
   retryPolicy: live(RetryPolicySchema),
 })
 
@@ -203,6 +264,9 @@ function resolveModels(models: readonly XaiCatalogModel[] | undefined): XaiCatal
       ...model.name === undefined ? {} : { name: model.name },
       ...model.description === undefined ? {} : { description: model.description },
       ...model.contextWindow === undefined ? {} : { contextWindow: model.contextWindow },
+      ...model.standardContextWindow === undefined ? {} : { standardContextWindow: model.standardContextWindow },
+      ...model.longContextWindow === undefined ? {} : { longContextWindow: model.longContextWindow },
+      ...model.contextTier === undefined ? {} : { contextTier: model.contextTier },
       ...model.maxTokens === undefined ? {} : { maxTokens: model.maxTokens },
       ...model.inputModalities === undefined || model.inputModalities.length === 0
         ? { inputModalities: ['text', 'image'] as const }
@@ -210,6 +274,7 @@ function resolveModels(models: readonly XaiCatalogModel[] | undefined): XaiCatal
       ...model.reasoningEfforts === undefined || model.reasoningEfforts.length === 0
         ? {}
         : { reasoningEfforts: [...model.reasoningEfforts] },
+      ...model.apiBackend === undefined ? {} : { apiBackend: model.apiBackend },
     }
   })
 }
@@ -241,6 +306,7 @@ export function plainConfig(config: Config): Config {
     ...read('defaultContextWindow'),
     ...read('models'),
     ...read('streamIdleTimeoutMs'),
+    ...read('catalogReadyTimeoutMs'),
     ...read('retryPolicy'),
   }
 }
@@ -261,17 +327,28 @@ export function resolveAdapterOptions(config: Config): XaiConnectionOptions {
     defaultContextWindow: config.defaultContextWindow ?? DEFAULT_CONTEXT_WINDOW,
     models: resolveModels(config.models),
     streamIdleTimeoutMs,
+    catalogReadyTimeoutMs: config.catalogReadyTimeoutMs ?? DEFAULT_CATALOG_READY_TIMEOUT_MS,
     retryPolicy: resolveRetryPolicy(config.retryPolicy, 'llm-xai-oauth: retryPolicy'),
+  }
+}
+
+/**
+ * Announce a committed live-catalog update. Cordis 0.3.0 runs every listener
+ * and aggregates synchronous failures; the catalog has already been updated,
+ * so a listener failure is logged as such instead of surfacing as a catalog
+ * fetch failure.
+ */
+export function notifyModelsUpdated(ctx: Context): void {
+  try {
+    ;(ctx as unknown as { emit: (event: string, provider: string) => void }).emit('llm/models-updated', PROVIDER)
+  } catch (error: unknown) {
+    ctx.logger.warn('llm-xai-oauth: model catalog updated, but a listener threw')
+    ctx.logger.warn(error)
   }
 }
 
 export async function apply(ctx: Context, config: Config): Promise<void> {
   const oauth = defaultOAuthConfig()
-  const ready = bootstrapXaiOAuth(oauth, ctx).catch((error: unknown) => {
-    ctx.logger.warn('llm-xai-oauth: startup token search / login did not finish')
-    ctx.logger.warn(error)
-    return undefined
-  })
 
   const current: () => Config = () => plainConfig(config)
   let lastRaw: Config | undefined
@@ -294,6 +371,31 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
   }
   options()
 
+  // Bootstrap needs a verifier that uses this route's real endpoint. One
+  // bounded authenticated read proves an access-only grant; a refresh-bearing
+  // grant is proved by one forced refresh.
+  const ready = bootstrapXaiOAuth(oauth, ctx, {
+    verify: async candidate => {
+      if (candidate.refreshToken !== null) {
+        await refreshStoredTokens(oauth, { force: true })
+        return
+      }
+      const connection = options()
+      // Authorization and quota are separate evidence: an accepted 2xx read
+      // proves the access-only grant even if the quota payload is unusable.
+      await verifyAccessOnlyGrant(
+        connection.baseURL,
+        candidate.accessToken,
+        connection.clientVersion,
+        connection.clientMode,
+      )
+    },
+  }).catch((error: unknown) => {
+    ctx.logger.warn('llm-xai-oauth: startup token search / login did not finish')
+    ctx.logger.warn(error)
+    return undefined
+  })
+
   const resolveAccessToken = async (): Promise<string> => {
     await ready
     try {
@@ -302,31 +404,144 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
       throw new LlmError(
         error instanceof Error ? error.message : 'xAI OAuth token is unavailable',
         credentialFailureCode(error),
-        { cause: error },
+        { cause: error, ...credentialFailureOptions(error) },
       )
     }
   }
 
-  const refreshAccessToken = async (): Promise<string> => {
+  const refreshAccessToken = async (
+    connection: XaiConnectionOptions,
+    rejectedAccessToken?: string,
+  ): Promise<string> => {
+    void connection
     await ready
     try {
-      return await refreshAccessTokenAfterUnauthorized(oauth)
+      // The refused generation travels with the retry so a store that another
+      // process already rotated is reused instead of rotated again.
+      return await refreshAccessTokenAfterUnauthorized(oauth, rejectedAccessToken)
     } catch (error) {
       throw new LlmError(
         error instanceof Error ? error.message : 'xAI OAuth token refresh failed',
         credentialFailureCode(error),
-        { cause: error },
+        { cause: error, ...credentialFailureOptions(error) },
       )
     }
   }
 
   let liveCatalog: XaiCatalogModel[] | undefined
+  type LiveCatalogOutcome = { status: 'ready' | 'empty' | 'failed'; modelCount?: number; reason?: string }
+  let catalogOutcome: LiveCatalogOutcome | undefined
+  let catalogFetch: Promise<LiveCatalogOutcome> | undefined
+  // One coalesced startup catalog request: concurrent first requests share it,
+  // a timeout only bounds the caller's wait, and a settled failure is not
+  // retried on every later request.
+  const refreshLiveCatalog = (): Promise<LiveCatalogOutcome> => {
+    if (catalogOutcome !== undefined) return Promise.resolve(catalogOutcome)
+    if (catalogFetch !== undefined) return catalogFetch
+    const pending = (async (): Promise<LiveCatalogOutcome> => {
+      try {
+        await ready
+        const connection = options()
+        const token = await resolveAccessToken()
+        const dispatcher = proxyDispatcher()
+        const response = await undiciFetch(`${connection.baseURL.replace(/\/$/u, '')}/models`, {
+          method: 'GET',
+          headers: {
+            authorization: `Bearer ${token}`,
+            accept: 'application/json',
+            ...grokClientHeaders(connection.clientVersion, connection.clientMode),
+          },
+          signal: AbortSignal.timeout(15_000),
+          ...dispatcher === undefined ? {} : { dispatcher },
+        })
+        if (!response.ok) {
+          return { status: 'failed', reason: `HTTP ${response.status}` }
+        }
+        const payload = await response.json() as unknown
+        const rows = payload !== null && typeof payload === 'object' && Array.isArray((payload as { data?: unknown }).data)
+          ? (payload as { data: unknown[] }).data
+          : Array.isArray(payload) ? payload : []
+        const listed = rows
+          .map(catalogModelFromListing)
+          .filter((model): model is XaiCatalogModel => model !== undefined)
+        if (listed.length === 0) {
+          return { status: 'empty', reason: 'listing contained no usable models' }
+        }
+        liveCatalog = mergeXaiCatalog(connection.models, listed)
+        // 0.2.2 declared this event so consumers reload `listModels()`; older
+        // hosts do not declare it, and an unknown event is a no-op there.
+        notifyModelsUpdated(ctx)
+        return { status: 'ready', modelCount: listed.length }
+      } catch (error: unknown) {
+        return { status: 'failed', reason: error instanceof Error ? error.message : String(error) }
+      }
+    })()
+    catalogFetch = pending
+    void pending.then((outcome) => {
+      catalogOutcome = outcome
+      if (catalogFetch === pending) catalogFetch = undefined
+      if (outcome.status === 'ready') {
+        ctx.logger.info(`llm-xai-oauth: live SuperGrok catalog ready (${outcome.modelCount ?? 0} models)`)
+      } else if (outcome.status === 'empty') {
+        ctx.logger.warn('llm-xai-oauth: live SuperGrok catalog returned no usable models; using the static fallback')
+      } else {
+        ctx.logger.warn(`llm-xai-oauth: live SuperGrok catalog unavailable (${outcome.reason ?? 'unknown error'}); using the static fallback`)
+      }
+    })
+    return pending
+  }
+
+  const awaitLiveCatalog = (
+    signal: AbortSignal | undefined,
+    timeoutMs: number,
+  ): Promise<CatalogWaitOutcome> => {
+    if (liveCatalog !== undefined && liveCatalog.length > 0) {
+      return Promise.resolve({ status: 'ready', source: 'live', modelCount: liveCatalog.length })
+    }
+    if (signal?.aborted) {
+      return Promise.resolve({ status: 'cancelled', source: 'static', reason: 'caller aborted before the live catalog was ready' })
+    }
+    const refresh = refreshLiveCatalog()
+    const bound = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : DEFAULT_CATALOG_READY_TIMEOUT_MS
+    return new Promise<CatalogWaitOutcome>((resolve) => {
+      let settled = false
+      let timer: ReturnType<typeof setTimeout> | undefined
+      const finish = (outcome: CatalogWaitOutcome): void => {
+        if (settled) return
+        settled = true
+        if (timer !== undefined) clearTimeout(timer)
+        if (signal !== undefined) signal.removeEventListener('abort', onAbort)
+        resolve(outcome)
+      }
+      const onAbort = (): void => {
+        finish({ status: 'cancelled', source: 'static', reason: 'caller aborted while waiting for the live catalog' })
+      }
+      timer = setTimeout(() => {
+        ctx.logger.warn(`llm-xai-oauth: live catalog not ready within ${bound}ms; routing this request with the static fallback`)
+        finish({ status: 'timeout', source: 'static', reason: `live catalog not ready within ${bound}ms` })
+      }, bound)
+      if (signal !== undefined) signal.addEventListener('abort', onAbort, { once: true })
+      refresh.then((outcome) => {
+        if (outcome.status === 'ready') {
+          finish({ status: 'ready', source: 'live', modelCount: outcome.modelCount })
+        } else {
+          finish({ status: outcome.status, source: 'static', reason: outcome.reason })
+        }
+      })
+    })
+  }
   const adapter = new XaiAdapter({
     options,
     resolveAccessToken,
     refreshAccessToken,
     resolveAttachments: () => ctx.get('attachments'),
     liveCatalog: () => liveCatalog,
+    awaitCatalog: awaitLiveCatalog,
+    onRouteDecision: (decision) => {
+      ctx.logger.info(
+        `llm-xai-oauth: route model=${decision.model} backend=${decision.backend} source=${decision.source} reason=${decision.reason} catalogWait=${decision.catalogWait}`,
+      )
+    },
   })
   // Do not registerConfigurableProviders('xai'): llm-pi-ai already advertises
   // the catalog key. This plugin owns the live adapter route instead, which is
@@ -336,37 +551,6 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
     ctx.logger.warn('llm-xai-oauth: live SuperGrok catalog unavailable; using the static fallback')
     ctx.logger.warn(error)
   })
-
-  async function refreshLiveCatalog(): Promise<void> {
-    const connection = options()
-    const token = await resolveAccessToken()
-    const dispatcher = proxyDispatcher()
-    const response = await undiciFetch(`${connection.baseURL.replace(/\/$/u, '')}/models`, {
-      method: 'GET',
-      headers: {
-        authorization: `Bearer ${token}`,
-        accept: 'application/json',
-        ...grokClientHeaders(connection.clientVersion, connection.clientMode),
-      },
-      signal: AbortSignal.timeout(15_000),
-      ...dispatcher === undefined ? {} : { dispatcher },
-    })
-    if (!response.ok) {
-      throw new Error(`xAI /models failed (HTTP ${response.status})`)
-    }
-    const payload = await response.json() as unknown
-    const rows = payload !== null && typeof payload === 'object' && Array.isArray((payload as { data?: unknown }).data)
-      ? (payload as { data: unknown[] }).data
-      : Array.isArray(payload) ? payload : []
-    const listed = rows
-      .map(catalogModelFromListing)
-      .filter((model): model is XaiCatalogModel => model !== undefined)
-    if (listed.length === 0) return
-    liveCatalog = mergeXaiCatalog(connection.models, listed)
-    // 0.2.2 declared this event so consumers reload `listModels()`; older hosts
-    // do not declare it, and an unknown event is a no-op there.
-    ;(ctx as { emit: (event: string, provider: string) => void }).emit('llm/models-updated', PROVIDER)
-  }
   let registeredPolicy = options().retryPolicy
   const ensureRegistrationFacts = (): void => {
     const policy = options().retryPolicy
@@ -445,7 +629,10 @@ function registerAccountSurface(ctx: Context, account: AccountSession): void {
       requestBody: 'buffered',
       fetch: async (request) => {
         const url = new URL(request.url, 'http://127.0.0.1')
-        return json(await account.status(url.searchParams.get('refresh') === '1'))
+        return json(await account.status(
+          url.searchParams.get('refresh') === '1',
+          url.searchParams.get('retry') === '1',
+        ))
       },
     }), 'llm-xai-oauth: account status route')
     child.effect(() => connection.fetch!.register!({

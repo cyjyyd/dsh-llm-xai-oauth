@@ -8,6 +8,16 @@ import type { ContentBlock, GenerateOptions } from '@deepseek-ai/dsh-llm'
 
 /** Same four-characters-per-token density the harness token meter uses. */
 const CHARS_PER_TOKEN = 4
+/**
+ * Conservative visual estimate used only for adapter-side early budgeting.
+ * It is a documented local heuristic (not a provider token meter or price):
+ * 85 base tokens plus 170 tokens per 512px tile, falling back to 1024 tokens
+ * when the image dimensions are unavailable.
+ */
+const IMAGE_BASE_TOKENS = 85
+const IMAGE_TILE_SIZE = 512
+const IMAGE_TILE_TOKENS = 170
+const IMAGE_UNKNOWN_TOKENS = 1024
 
 function textTokens(text: string): number {
   return Math.ceil(text.length / CHARS_PER_TOKEN)
@@ -20,6 +30,23 @@ function blockTokens(block: ContentBlock): number {
       return textTokens(block.text)
     case 'tool-call':
       return textTokens(block.name) + textTokens(block.arguments)
+    case 'image': {
+      const record = block as {
+        offloaded?: unknown
+        attachment?: { width?: unknown; height?: unknown }
+      }
+      if (record.offloaded === true) return textTokens(JSON.stringify(block))
+      const width = record.attachment?.width
+      const height = record.attachment?.height
+      if (
+        typeof width === 'number' && Number.isFinite(width) && width > 0
+        && typeof height === 'number' && Number.isFinite(height) && height > 0
+      ) {
+        const tiles = Math.ceil(width / IMAGE_TILE_SIZE) * Math.ceil(height / IMAGE_TILE_SIZE)
+        return IMAGE_BASE_TOKENS + tiles * IMAGE_TILE_TOKENS
+      }
+      return IMAGE_UNKNOWN_TOKENS
+    }
     default: {
       // 0.1.5 nests a tool result's blocks here; 0.1.7 moved them onto the
       // tool-role message, so this branch only fires on the older host.

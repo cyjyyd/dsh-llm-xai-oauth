@@ -1,0 +1,89 @@
+{
+  "kind": "local-synthetic-replay",
+  "realGrokRun": false,
+  "note": "Synthetic local Responses/Chat Completions replay over a non-private toy fixture. It is not a live DSH or Grok Build run, does not contact xAI, and does not prove runtime parity or subscription-proxy capability.",
+  "fixtureRepo": "tests/fixtures/tiny-readonly-repo",
+  "fixtureMarker": "blue-lantern-42",
+  "officialDocs": {
+    "urls": [
+      "https://docs.grok.com/developers/grok-4-7",
+      "https://docs.grok.com/developers/rest-api-reference/inference/responses",
+      "https://docs.grok.com/build/features/sessions"
+    ],
+    "usage": "reference URLs only; this local replay asserts the plugin wire shape, not live Grok behavior or subscription-proxy capability",
+    "contentCopied": false
+  },
+  "dsh": {
+    "harness": "registered dsh-llm-xai-oauth xai adapter via plugin apply()",
+    "hostContract": "@deepseek-ai/dsh-llm@0.3.0-rc.1",
+    "model": "grok-4.7",
+    "reasoningEffort": "high",
+    "apiBackend": "responses",
+    "expectedRoute": "/v1/responses",
+    "expectedRequest": {
+      "store": false,
+      "include": ["reasoning.encrypted_content"],
+      "stream": true
+    },
+    "expectedClientHeaders": {
+      "x-grok-client-version": "1.0.98",
+      "x-grok-client-mode": "cli",
+      "user-agent": "xai-grok-workspace/1.0.98"
+    },
+    "turn1": {
+      "prompt": "Read README.md in this fixture repository and reply with its marker.",
+      "reasoning": "I should read the fixture README.",
+      "encryptedReasoning": "synthetic-encrypted-reasoning-blue-lantern",
+      "reasoningItemId": "rs_fixture_1",
+      "toolCall": {
+        "id": "call_fixture_1",
+        "itemId": "fc_fixture_1",
+        "name": "read",
+        "arguments": "{\"file_path\":\"README.md\"}"
+      },
+      "expectedMarker": "blue-lantern-42"
+    },
+    "turn2": {
+      "answer": "FIXTURE_ANSWER: the marker is blue-lantern-42.",
+      "expectedMarker": "blue-lantern-42"
+    },
+    "multiTurn": {
+      "note": "Synthetic 3-turn local tool loop over the same non-private toy fixture; it is not a live Grok/DSH run.",
+      "turn2": {
+        "reasoning": "I should read the other fixture files in parallel.",
+        "encryptedReasoning": "synthetic-encrypted-reasoning-multi-turn",
+        "reasoningItemId": "rs_fixture_multi_1",
+        "toolCalls": [
+          {
+            "outputIndex": 1,
+            "id": "call_fixture_2a",
+            "itemId": "fc_fixture_2a",
+            "name": "read",
+            "arguments": "{\"file_path\":\"notes.txt\"}",
+            "expectedMarker": "copper-heron-17"
+          },
+          {
+            "outputIndex": 2,
+            "id": "call_fixture_2b",
+            "itemId": "fc_fixture_2b",
+            "name": "read",
+            "arguments": "{\"file_path\":\"package.json\"}",
+            "expectedMarker": "tiny-readonly-fixture"
+          }
+        ]
+      },
+      "turn3": {
+        "answer": "MULTI_TURN_ANSWER: blue-lantern-42 copper-heron-17 tiny-readonly-fixture.",
+        "expectedMarkers": ["blue-lantern-42", "copper-heron-17", "tiny-readonly-fixture"]
+      }
+    }
+  },
+  "chatBaseline": {
+    "expectedRoute": "/v1/chat/completions",
+    "expectedRequest": {
+      "stream": true,
+      "stream_options": { "include_usage": true }
+    },
+    "reasoningField": "reasoning_content"
+  }
+}

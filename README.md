@@ -41,11 +41,13 @@ Swap `headless` for `web` or `tui`. **Updates must use `@latest`.** A bare
 
 ## Setup in five minutes
 
-You need Node.js ≥ 22.19 and a DeepSeek Harness CLI (`npm i -g @deepseek-ai/dsh`).
-Supported on `0.2.1-rc.2` through `0.2.1-rc.5`, and on `0.2.2-rc.1`, `0.2.2-rc.3` and `0.2.2-rc.5`, plus newer releases of that line — the line the
-Windows and macOS desktop builds ship. dsh `0.2.0` and every `0.1.x` release have been dropped: their settings API and message shapes are gone upstream.
+You need Node.js ≥ 22.19 on the 0.2.x line; DSH `0.3.0` requires Node.js `^24.22.3 || >=26.13.1`. Install the DeepSeek Harness CLI (`npm i -g @deepseek-ai/dsh`).
+Supported on `0.2.1-rc.2` through `0.2.1-rc.5`, on `0.2.2-rc.1`, `0.2.2-rc.3` and `0.2.2-rc.5`, and on `0.3.0-rc.1`, `0.3.0-rc.3`, `0.3.0-rc.4` and `0.3.0-rc.5` — the 0.2.2 line is what the
+Windows and macOS desktop builds shipped before 0.3.0. dsh `0.2.0` and every `0.1.x` release have been dropped: their settings API and message shapes are gone upstream.
 Prereleases of a supported line that were never verified are rejected. See the
-[compatibility audit](https://github.com/cyjyyd/dsh-llm-xai-oauth/blob/main/docs/compatibility-audit-0.2.2-rc.1.md) for the evidence.
+[compatibility audit](https://github.com/cyjyyd/dsh-llm-xai-oauth/blob/main/docs/compatibility-audit-0.2.2-rc.1.md), the 0.5.0 release notes for the `0.3.0-rc.1` validation, the 0.5.1 release notes for the `0.3.0-rc.3` validation, and the 0.6.0 release notes for the `0.3.0-rc.4` and `0.3.0-rc.5` validations ([English](docs/release-notes-0.6.0.md), [中文](docs/release-notes-0.6.0.zh.md)).
+
+The `0.6.0` candidate keeps Chat Completions as the default unless a trusted catalog entry explicitly declares `api_backend: "responses"`; Chat usage percentages are normalized as inclusive or split totals, and contradictory or malformed usage is rejected. These paths are verified with local synthetic fixtures and loopback mocks only — not real xAI wire, subscription-billing, or native Grok Build equivalence. `0.4.0-alpha.1` is not supported; the native Grok CLI is not a version gate for this plugin.
 
 ### 1. Add the plugin to a profile
 
@@ -92,9 +94,9 @@ Desktop and Web render the same page, so the steps are the same. After installin
 3. Choose **Open authorization page** and confirm SuperGrok / X Premium at xAI. The card then reads *Signed in · remaining xx%*.
 4. Return to any conversation. Under the composer, beside the context meter, the **SuperGrok remaining credit** bar appears. Green means plenty remains, yellow means about half is used, and red means it is nearly exhausted.
 
-![SuperGrok sign-in card at the bottom of Models settings](docs/desktop-models.png)
+![SuperGrok sign-in card at the bottom of Models settings](https://raw.githubusercontent.com/cyjyyd/dsh-llm-xai-oauth/3d7fbb076a331e7dd556f639205bb9e17a5b2a7d/docs/desktop-models.png)
 
-![SuperGrok remaining-credit bar under the composer](docs/desktop-quota.png)
+![SuperGrok remaining-credit bar under the composer](https://raw.githubusercontent.com/cyjyyd/dsh-llm-xai-oauth/3d7fbb076a331e7dd556f639205bb9e17a5b2a7d/docs/desktop-quota.png)
 
 The screenshots are from Desktop 0.2.2. Web uses the same Settings → Models page and the same composer dock.
 
@@ -106,6 +108,17 @@ Install it in the profile that owns the window:
 | Web | `dsh plugin --profile web add dsh-llm-xai-oauth@latest`, restart Web, then open **Settings → Models**. |
 
 The token is still written only to `~/.grok-bridge/auth.json` on this machine. The credit bar appears under the composer only while the current session selects the `xai` route, and only then asks the local Host for status about once a minute (every 30 seconds after 80% of the credit is used, every 2 seconds while a code is waiting). The payload is the phase, user code, verification URL, and remaining percent only — **never** the access or refresh token. `/xai-login` and `/xai-usage` do the same thing from a session. They are for a person; the model cannot call them.
+
+### Account state across Models and the composer
+
+Both surfaces view one account snapshot per page. A login, cancel, or terminal
+refresh started in **Settings → Models** reaches the composer capsule
+immediately, and a capsule action reaches the card, without waiting for the
+other surface's own 60/300 s timer. While both are mounted they share one poll
+loop, so the provider cadence does not increase: 2 s while a device code is
+waiting, 60 s normally, and 300 s when the current billing period ends in the
+future. Synchronization is per page (one browser client); cross-tab,
+cross-window, and server push are not provided.
 
 The credit endpoint is unofficial. When it cannot be read, both the settings card and the composer say credit is temporarily unavailable, and chat keeps working. Without a GUI, the CLI login below still works. On Desktop and Web, use the card above instead. `npx dsh-llm-xai-oauth login` installs its own dependencies; do not run this CLI by hand from the profile `node_modules`, because a profile does not install the host packages.
 
@@ -194,17 +207,21 @@ agent-default-model:
 
 Or pass `--provider` / `--model`, or use `/model` in the TUI. At startup the plugin calls `GET {baseURL}/models` with the current token; `/model` prefers that live catalog (currently `grok-4.7` with xhigh, `grok-4.5` up to high). The static fallback still lists `grok-4.3`.
 
+In the `0.6.0` candidate, the adapter follows each model's trusted catalog `api_backend`: `responses` selects `POST /v1/responses` and replays encrypted reasoning, function calls, and tool results across turns; `chat_completions` or an absent/unknown value keeps the existing `POST /v1/chat/completions` path. This Responses path is experimental: it has local synthetic replay evidence only, not live Grok or subscription-proxy validation, and it is not the default for unknown models. Chat Completions usage accepts inclusive (`reasoning <= completion`) and split (`total = prompt + completion + reasoning`) totals, treating reasoning as an output subset without double counting, and rejects contradictory or malformed usage conservatively.
+
 | Model | Context | Output cap | Reasoning efforts |
 | --- | --- | --- | --- |
-| `grok-4.7` | 500K (the subscription listing's standard tier is 256K; the plugin keeps the larger long context) | 64K | off / low / medium / high / xhigh |
-| `grok-4.5` | 500K | 64K | off / low / medium / high |
-| `grok-4.3` | 1M | 30K | off / low / medium / high |
+| `grok-4.7` | conservative 256K standard fallback; 500K long estimate only with explicit `contextTier: "long"` opt-in; a live listing window is the authoritative standard | 64K | off / low / medium / high / xhigh |
+| `grok-4.5` | conservative 256K standard fallback; 500K long estimate only with explicit `contextTier: "long"` opt-in (not live-verified) | 64K | off / low / medium / high |
+| `grok-4.3` | conservative 256K standard fallback; 1M long estimate only with explicit `contextTier: "long"` opt-in (not live-verified) | 30K | off / low / medium / high |
 
 `max` in a DeepSeek-style picker maps to `xhigh`.
 
 Optional plugin settings are `baseURL`, `reasoningEffort`, `models`, and the retry / idle timeout. They live in the profile patch, the same place every other dsh `0.2.x` setting lives, and a change reaches the next request without a restart because the fields are volatile.
 
-Long SuperGrok chats can fill the 500K window and then 400 with a generic `INVALID_REQUEST` because `max_tokens` no longer fits. From 0.1.3 the adapter projects the next prompt from the last usage sample and, when remaining context cannot hold the requested completion, throws `CONTEXT_WINDOW_EXCEEDED` so harness overflow compaction can retry. Compaction / title calls still go through, with `max_tokens` clamped to the remainder.
+In `0.6.0`, context-window facts keep their provenance: a live `/models` `context_window` is the service's declared standard tier and is authoritative (it is not silently replaced by a larger fallback); an explicitly configured `contextWindow` / `standardContextWindow` / `longContextWindow` is preserved, and the long tier is only active with an explicit per-model `contextTier: "long"` opt-in. When neither a listing nor configuration declares a window (including unknown/unlisted old models), the route uses a conservative 256K standard upper-bound fallback (also the harness generic default) instead of claiming an unverified 500K window. The built-in 500K/1M long values are estimates recorded as opt-in long windows, not live-verified capabilities. No subscription-proxy long-context or native compaction endpoint is assumed.
+
+Long SuperGrok chats can fill the selected window and then 400 with a generic `INVALID_REQUEST` because `max_tokens` no longer fits. From 0.1.3 the adapter projects the next prompt from the last usage sample and, when remaining context cannot hold the requested completion, throws `CONTEXT_WINDOW_EXCEEDED` so harness overflow compaction can retry. From `0.6.0` this also uses the current request estimate when no reliable sample exists yet (including a conservative local image estimate), and samples are scoped by session, opaque account fingerprint, model, backend, context window and explicit context tier with a bounded 30-minute TTL and explicit clear. The scope is frozen when the actual request attempt is issued: a catalog switch during streaming cannot move the old request's sample into the new scope, and a pre-output 401/403 retry re-reads the fresh token and current scope without adding another refresh. Compaction / title calls still go through, with `max_tokens` clamped to the remainder, and do not overwrite the formal sample. Tool results must pair one-to-one with their original `call_id`; distinct canonical tool calls that reuse one `call_id` fail closed with `MALFORMED_RESPONSE` before an executable tool or successful `tool-calls` finish is emitted (duplicate events for the same item/index remain idempotent). Replies already partially emitted are never refreshed or replayed.
 
 ## 401 / expiry
 
@@ -223,6 +240,12 @@ journalctl --user -u dsh-llm-xai-oauth.service -n 50
 | dump-config has no `llm-xai-oauth` | plugin is not in this profile | repeat step 1 |
 | token exists but dsh still uses DeepSeek | `agent-default-model` is not `xai` | `/model`, or edit settings.yaml |
 | `daemon --install` fails | no user systemd / linger | use cron, or `loginctl enable-linger $USER` |
+
+If a previous process was killed while writing the token store, the store can be
+left locked. The plugin reports the exact `refresh.lock` path and never removes
+it automatically; follow
+[docs/manual-lock-recovery.md](https://github.com/cyjyyd/dsh-llm-xai-oauth/blob/3d7fbb076a331e7dd556f639205bb9e17a5b2a7d/docs/manual-lock-recovery.md). Automatic crash
+recovery is deferred to a separately approved change.
 
 `HTTPS_PROXY` / `HTTP_PROXY` apply to login, refresh, and chat.
 

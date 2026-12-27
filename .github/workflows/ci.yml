@@ -5,6 +5,8 @@ on:
   pull_request:
 jobs:
   test:
+    # devDependencies pin @deepseek-ai/dsh-*@0.3.0-rc.1 and cordis 4.2.0.
+    name: test (0.3.0-rc.1, ${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
@@ -14,6 +16,39 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: 26.13.1
       - run: npm ci --no-audit --no-fund
       - run: npm test
+  strict-host:
+    # Targeted regression matrix: the existing rc.1 devDependency legs above
+    # stay as the comparison; these four legs overlay the pinned rc.4/rc.5
+    # family and boot the real unmodified Host from the exact official tarball.
+    name: strict-host (${{ matrix.dsh }}, ${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        dsh: [0.3.0-rc.4, 0.3.0-rc.5]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 26.13.1
+      - name: Install rc.1 devDependencies
+        run: npm ci --no-audit --no-fund
+      - name: Overlay pinned ${{ matrix.dsh }} devDependencies
+        run: node scripts/ci-dev-deps.mjs --version ${{ matrix.dsh }}
+      - name: Typecheck against ${{ matrix.dsh }} packages
+        run: npm run typecheck
+      - name: Full test suite against ${{ matrix.dsh }} packages
+        env:
+          EXPECTED_DSH_VERSION: ${{ matrix.dsh }}
+        run: npm test
+      - name: Install exact ${{ matrix.dsh }} Host tree
+        run: node scripts/ci-install-host.mjs --version ${{ matrix.dsh }} --dir .ci-host
+      - name: Verify strict Host gate and packed real-entry smoke
+        run: node scripts/ci-strict-host.mjs --version ${{ matrix.dsh }} --host-dir .ci-host --json-out ci-strict-host-${{ matrix.dsh }}-${{ matrix.os }}.json
+      - name: Show strict Host result
+        if: always()
+        run: cat ci-strict-host-${{ matrix.dsh }}-${{ matrix.os }}.json

@@ -37,7 +37,9 @@ profile 换成 `web` 或 `tui` 即可。**更新必须带 `@latest`。** 写成�
 
 ## 5 分钟配好
 
-下面默认你已经能运行 `dsh`（`npm i -g @deepseek-ai/dsh`，支持 `0.2.1-rc.2` 至 `0.2.1-rc.5`，以及 `0.2.2-rc.1`、`0.2.2-rc.3`、`0.2.2-rc.5` 及该线更新版本；桌面端安装包就在这条版本线上），Node.js ≥ 22.19。dsh `0.2.0` 与所有 `0.1.x` 已不再支持——它们的设置接口与消息结构在上游已移除。未经验证的预发布版会被拒绝。审计过程见[兼容性审计记录](https://github.com/cyjyyd/dsh-llm-xai-oauth/blob/main/docs/compatibility-audit-0.2.2-rc.1.md)。
+下面默认你已经能运行 `dsh`（`npm i -g @deepseek-ai/dsh`，支持 `0.2.1-rc.2` 至 `0.2.1-rc.5`，`0.2.2-rc.1`、`0.2.2-rc.3`、`0.2.2-rc.5`，以及 `0.3.0-rc.1`、`0.3.0-rc.3`、`0.3.0-rc.4`、`0.3.0-rc.5`；0.3.0 线需要 Node.js `^24.22.3 || >=26.13.1`，0.2.x 宿主仍支持 Node.js ≥ 22.19）。dsh `0.2.0` 与所有 `0.1.x` 已不再支持——它们的设置接口与消息结构在上游已移除。未经验证的预发布版会被拒绝。审计过程见[兼容性审计记录](https://github.com/cyjyyd/dsh-llm-xai-oauth/blob/main/docs/compatibility-audit-0.2.2-rc.1.md)，`0.3.0-rc.1` 的验证见 0.5.0 发布说明，`0.3.0-rc.3` 的验证见 0.5.1 发布说明，`0.3.0-rc.4` 与 `0.3.0-rc.5` 的验证见 0.6.0 发布说明（[英文](docs/release-notes-0.6.0.md)、[中文](docs/release-notes-0.6.0.zh.md)）。
+
+`0.6.0` 候选在没有可信目录明确声明 `api_backend: "responses"` 时仍默认走 Chat Completions；Chat 用量按 inclusive 或 split 总量归并，矛盾或非法用量保守拒绝。这些路径仅有本地合成 fixture 与 loopback mock 验证，不代表真实 xAI 线协议、订阅计费或原生 Grok Build 等价性。`0.4.0-alpha.1` 不受支持；原生 Grok CLI 不是本插件的版本 gate。
 
 ### 1. 把插件装进 profile
 
@@ -84,11 +86,11 @@ Desktop 和 Web 用的是同一套页面，操作完全相同。装好并重启�
 3. 再点 **打开授权页面**，在 xAI 页面确认 SuperGrok / X Premium。确认后卡片变成「已登录 · 剩余 xx%」。
 4. 回到任意会话。输入框下方、上下文占用旁边会出现 **SuperGrok 剩余额度**。绿色表示剩余充足，大约用掉一半时变黄，接近用尽时变红。
 
-![模型设置页底部的 SuperGrok 登录卡片](docs/desktop-models.png)
+![模型设置页底部的 SuperGrok 登录卡片](https://raw.githubusercontent.com/cyjyyd/dsh-llm-xai-oauth/3d7fbb076a331e7dd556f639205bb9e17a5b2a7d/docs/desktop-models.png)
 
-![输入框下方的 SuperGrok 剩余额度条](docs/desktop-quota.png)
+![输入框下方的 SuperGrok 剩余额度条](https://raw.githubusercontent.com/cyjyyd/dsh-llm-xai-oauth/3d7fbb076a331e7dd556f639205bb9e17a5b2a7d/docs/desktop-quota.png)
 
-上图来自 Desktop 0.2.2。Web 的 **设置 → 模型** 和输入框下方是同一套组件，位置相同。当前会话如果仍显示 256K，是这次进程启动前写下的记录；重启 Desktop 后，下一次请求会写成 500K。已打开的旧会话不会自己改掉。
+上图来自 Desktop 0.2.2。Web 的 **设置 → 模型** 和输入框下方是同一套组件，位置相同。当前会话如果仍显示旧的上下文窗口值，是这次进程启动前写下的记录；重启 Desktop 后，下一次请求会按当前目录/配置写入（无可靠声明时默认保守标准 256K，只有显式配置 `contextTier: "long"` 才启用 long 窗口）。已打开的旧会话不会自己改掉。
 
 安装位置不同：
 
@@ -98,6 +100,10 @@ Desktop 和 Web 用的是同一套页面，操作完全相同。装好并重启�
 | Web | `dsh plugin --profile web add dsh-llm-xai-oauth@latest`，重启 Web 后再打开 **设置 → 模型**。 |
 
 登录成功后，token 仍只写在本机 `~/.grok-bridge/auth.json`。只有当前会话选择 `xai` 路由时，输入框下方才显示额度条，并每分钟向本机 Host 拉一次状态（额度用到 80% 以后改为 30 秒，等待授权时 2 秒）。返回给页面的内容只有登录阶段、用户码、授权地址和剩余百分比，**不包含** access token 或 refresh token。会话里也可以输入 `/xai-login` 和 `/xai-usage`，这两条命令只给人用，模型调不到。
+
+### Models 卡片与 Composer 的账户状态
+
+两个界面共享同一页面的一份账户快照。在 **设置 → 模型** 里发起的登录、取消或终态刷新会立即同步到输入框下方的额度胶囊，胶囊发起的操作也会同步回卡片，无需等待另一个界面自己的 60/300 秒定时器。两个界面同时挂载时共用一条轮询，provider 请求频率不会增加：等待设备码时 2 秒，正常 60 秒，当前计费周期在未来结束时 300 秒。同步只发生在同一页面（同一浏览器客户端）；不提供跨标签页、跨窗口或服务端推送。
 
 额度来自非官方接口。读不到时，设置卡片和输入框下方都显示「额度暂时无法读取」，不影响对话。没有图形界面时，命令行登录仍然可用。Desktop 和 Web 请优先用上面的卡片。`npx dsh-llm-xai-oauth login` 会自己准备依赖；不要到 profile 的 `node_modules` 里手跑这份 CLI，因为 profile 不安装宿主依赖。
 
@@ -188,17 +194,21 @@ agent-default-model:
 
 或启动参数 / TUI `/model`。启动时插件会用当前 token 打 `GET {baseURL}/models`，`/model` 列表以订阅实时目录为准（现在一般是 `grok-4.7` 带 xhigh、`grok-4.5` 到 high）。静态回退仍含 `grok-4.3`。
 
+在 `0.6.0` 候选中，适配器按可信目录声明的 `api_backend` 选择线协议：`responses` 走 `POST /v1/responses`，在多轮工具调用中重放加密推理、函数调用和工具结果；`chat_completions` 或未提供/未知的值时保留现有 `POST /v1/chat/completions` 路径。Responses 路径仍是实验性的：目前只有本地合成回放证据，没有真实 Grok 或订阅代理验证，也不会对未知模型默认启用。Chat Completions 用量接受 inclusive（`reasoning <= completion`）与 split（`total = prompt + completion + reasoning`）总量，reasoning 作为 output 子集归并不重复计费，矛盾或非法用量保守拒绝。
+
 | 模型 | 上下文 | 输出上限 | 思考强度 |
 | --- | --- | --- | --- |
-| `grok-4.7` | 500K（订阅列表的标准档是 256K，插件保留更大的长上下文） | 64K | off / low / medium / high / xhigh |
-| `grok-4.5` | 500K | 64K | off / low / medium / high |
-| `grok-4.3` | 1M | 30K | off / low / medium / high |
+| `grok-4.7` | 保守标准回退 256K；500K 仅作显式 `contextTier: "long"` opt-in 的 long 估计；实时列表窗口为权威标准档 | 64K | off / low / medium / high / xhigh |
+| `grok-4.5` | 保守标准回退 256K；500K 仅作显式 `contextTier: "long"` opt-in 的 long 估计（未实测） | 64K | off / low / medium / high |
+| `grok-4.3` | 保守标准回退 256K；1M 仅作显式 `contextTier: "long"` opt-in 的 long 估计（未实测） | 30K | off / low / medium / high |
 
 DeepSeek 风格选择器里的 `max` 会映射成 `xhigh`。
 
 可选配置是 `baseURL`、`reasoningEffort`、`models` 和重试 / 空闲超时。它们写在 profile patch 里，和 dsh `0.2.x` 的其它设置同一处；字段是 volatile 的，改完不用重启，下一次请求再生效。
 
-超长 SuperGrok 会话会把 500K 窗口填满，下一轮 `max_tokens` 装不下时代理常回笼统的 HTTP 400 `INVALID_REQUEST`。从 0.1.3 起，适配器用上一轮用量推算下一次 prompt；剩余上下文装不下请求的补全时，会抛 `CONTEXT_WINDOW_EXCEEDED`，让 harness 走溢出压缩再试。压缩 / 标题请求仍会发出，并把 `max_tokens` 钳到剩余窗口。
+在 `0.6.0` 中，上下文窗口按来源区分：实时 `/models` 返回的 `context_window` 是服务声明的标准档，作为权威值，不会被更大的回退静默覆盖；显式配置的 `contextWindow` / `standardContextWindow` / `longContextWindow` 保留，且只有显式 `contextTier: "long"` opt-in 才启用 long 档。列表和配置都没有声明窗口时（包括未知/未列出的旧模型），使用保守的已知标准上限 256K 兜底（也是 harness 的通用默认），不再把未经可靠声明的 500K 当作已验证窗口。内置 500K/1M 仅作为 opt-in long 档的估计值记录，不是实时实测能力。不假定订阅代理提供长上下文或原生压缩端点。
+
+超长 SuperGrok 会话会把所选窗口填满，下一轮 `max_tokens` 装不下时代理常回笼统的 HTTP 400 `INVALID_REQUEST`。从 0.1.3 起，适配器用上一轮用量推算下一次 prompt；剩余上下文装不下请求的补全时，会抛 `CONTEXT_WINDOW_EXCEEDED`，让 harness 走溢出压缩再试。从 `0.6.0` 起，尚无可靠样本时也会用当前请求估算（含保守的本地图像估算），样本按会话、账户不可逆指纹、模型、后端、上下文窗口与显式上下文档位隔离，带 30 分钟有界 TTL 与显式清理。作用域在实际请求 attempt 发出时冻结：流式过程中切换 catalogue 不会把旧请求样本记入新作用域，pre-output 401/403 的新 attempt 重新读取实际 token 与当前作用域且不扩大 refresh。压缩 / 标题请求仍会发出并把 `max_tokens` 钳到剩余窗口，且不覆盖正式样本。工具结果必须与原 `call_id` 一一对应；不同 canonical 工具调用共用同一个 `call_id` 时会在完成可执行工具或成功 `tool-calls` finish 前以 `MALFORMED_RESPONSE` 失败关闭（同一 item/index 的重复事件仍合法幂等）。已开始输出的回复不会自动刷新或重放。
 
 ## 401 / 过期排查
 
@@ -219,6 +229,10 @@ journalctl --user -u dsh-llm-xai-oauth.service -n 50
 | 有 token 但仍走 DeepSeek | `agent-default-model` 不是 xai | `/model` 切过去，或看 settings.yaml |
 | daemon --install 失败 | 没有用户 systemd / linger | 改用 cron，或 `loginctl enable-linger $USER` |
 
+如果上一个进程在写 token 存储时被强制结束，存储可能留下锁文件。插件会报告确切的 `refresh.lock`
+路径，且不会自动删除；请按
+[docs/manual-lock-recovery.md](https://github.com/cyjyyd/dsh-llm-xai-oauth/blob/3d7fbb076a331e7dd556f639205bb9e17a5b2a7d/docs/manual-lock-recovery.md) 人工恢复。自动崩溃恢复已延期到单独评审的改动。
+
 代理：`HTTPS_PROXY` / `HTTP_PROXY` 对登录、刷新、对话都生效。
 
 ## 它不是什么
@@ -232,4 +246,10 @@ journalctl --user -u dsh-llm-xai-oauth.service -n 50
 
 ## License
 
-MIT
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
+
+[MIT + No Claude（MITNC-1.0）](LICENSE) 适用于项目版权持有人有权重新许可的原创材料。它是源码可用许可，不是 OSI 批准的开源许可。除第 2 节定义的当事方外，其他人仍可按其条款使用、修改和分发这些材料。
+
+第 2 节排除 Anthropic 及其关联方，以及按许可定义代表其行事的人员和系统，并保留针对这些当事方的权利（包括文本和数据挖掘）。独立第三方仍可为自己的非 Anthropic 目的选择自己的工具；这并不授予 Anthropic 对该作品的任何权利。
+
+此前已授予的 MIT 许可和第三方条款保持不变。该许可不是技术访问封锁。参见[上游 MITNC 指南](https://github.com/the-shop/mitnc)。

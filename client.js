@@ -14,6 +14,10 @@ window.__ModuleLoader__.load({
       'signing-in': 'Starting…',
       waiting: 'Confirm this code on the authorization page.',
       'dock-waiting': 'Confirm the SuperGrok code in Models settings.',
+      checking: 'Checking the saved sign-in…',
+      'verify-failed': 'Could not confirm the saved sign-in.',
+      'retry-check': 'Check again',
+      'reading-credit': 'Signed in · reading credit',
       open: 'Open authorization page',
       copy: 'Copy code',
       copied: 'Copied',
@@ -56,6 +60,10 @@ window.__ModuleLoader__.load({
       'signing-in': '正在开始…',
       waiting: '在授权页面确认这个设备码。',
       'dock-waiting': '请到模型设置页确认 SuperGrok 设备码。',
+      checking: '正在确认已保存的登录…',
+      'verify-failed': '无法确认已保存的登录。',
+      'retry-check': '重新确认',
+      'reading-credit': '已登录 · 读取额度中',
       open: '打开授权页面',
       copy: '复制设备码',
       copied: '已复制',
@@ -102,74 +110,215 @@ window.__ModuleLoader__.load({
       return Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(1)
     }
 
+    // One shared account snapshot per page. The Models card and the composer
+    // dock are two consumers of the same Host/browser-client state, so they
+    // read the same accepted snapshot and share one poll loop. An accepted
+    // login/cancel result, or a later terminal read, reaches every mounted
+    // consumer without waiting for that surface's own 60/300 s timer. No
+    // upstream traffic is added: N consumers still produce one read per tick.
+    const account = {
+      snapshot: { phase: 'checking' },
+      failed: false,
+      subscribers: new Set(),
+      consumers: 0,
+      pollMs: 60000,
+      timer: 0,
+      controller: null,
+      readToken: 0,
+      issued: 0,
+      applied: 0,
+      mutation: 0,
+      mutationApplied: 0,
+      posting: 0,
+      failures: 0,
+      shortPolls: 0,
+    }
+
+    function accountNotify() {
+      for (const notify of account.subscribers) notify()
+    }
+
+    function accountClearTimer() {
+      if (account.timer !== 0) {
+        window.clearTimeout(account.timer)
+        account.timer = 0
+      }
+    }
+
+    function accountDelay(body, failed) {
+      if (failed) return Math.min(30000, 5000 * 2 ** Math.min(account.failures, 3))
+      if (body.phase === 'waiting') return 2000
+      if (body.phase === 'checking' || body.phase === 'reading-credit') {
+        // Bounded: a short poll only while real progress is pending.
+        account.shortPolls += 1
+        return account.shortPolls <= 15 ? 2000 : 10000
+      }
+      account.shortPolls = 0
+      if (body.phase === 'unverified') {
+        if (typeof body.retryAfterMs === 'number') return Math.min(300000, body.retryAfterMs)
+        return Math.min(30000, 5000 * 2 ** Math.min(account.failures, 3))
+      }
+      if (body.phase === 'signed-in') {
+        if (body.usageUnavailable === true) return 15000
+        const used = typeof body.usedPercent === 'number' ? body.usedPercent : 0
+        const quiet = body.issue === 'quota-exhausted'
+          || (typeof body.resetsAt === 'number' && body.resetsAt > Date.now())
+        return quiet ? 300000 : used >= 80 ? 30000 : account.pollMs
+      }
+      return 60000
+    }
+
+    // One timer for the page, independent of how many surfaces are mounted.
+    function accountSetTimer(ms) {
+      accountClearTimer()
+      if (account.consumers === 0 || account.posting > 0) return
+      account.timer = window.setTimeout(() => {
+        account.timer = 0
+        accountRead(false)
+      }, Math.max(250, ms))
+    }
+
+    function accountApply(body, failed) {
+      if (body !== undefined) account.snapshot = body
+      account.failed = failed
+      accountNotify()
+    }
+
+    function accountRead(manual) {
+      if (account.consumers === 0 || account.posting > 0) return
+      accountClearTimer()
+      if (account.controller !== null) {
+        account.controller.abort()
+        account.controller = null
+      }
+      const ticket = ++account.issued
+      const token = ++account.readToken
+      const attempt = new AbortController()
+      account.controller = attempt
+      let failed = false
+      const url = manual ? accountUrl('', '?refresh=1&retry=1') : accountUrl('')
+      fetch(url, { headers: { accept: 'application/json' }, signal: attempt.signal })
+        .then(response => response.json().then(body => ({ ok: response.ok, body })).catch(() => null))
+        .then(result => {
+          if (token !== account.readToken || attempt.signal.aborted) return
+          if (result === null || !result.ok || !result.body || typeof result.body.phase !== 'string') {
+            account.failures += 1
+            failed = true
+            accountApply(undefined, true)
+            return
+          }
+          if (result.body.phase !== 'unverified') account.failures = 0
+          if (ticket < account.applied) return
+          account.applied = ticket
+          accountApply(result.body, false)
+        })
+        .catch(() => {
+          if (token !== account.readToken || attempt.signal.aborted) return
+          account.failures += 1
+          failed = true
+          accountApply(undefined, true)
+        })
+        .finally(() => {
+          if (account.controller === attempt) account.controller = null
+          if (token === account.readToken) accountSetTimer(accountDelay(account.snapshot, failed))
+        })
+    }
+
+    function accountPost(path) {
+      const mutation = ++account.mutation
+      account.posting += 1
+      accountClearTimer()
+      // A mutation owns the transition: cancel and fence any read already in
+      // flight, and keep the poll loop paused until the POST settles so a GET
+      // cannot take a newer ticket and discard the action result.
+      if (account.controller !== null) {
+        account.controller.abort()
+        account.controller = null
+      }
+      account.readToken += 1
+      accountApply(undefined, false)
+      return fetch(accountUrl(path), {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', accept: 'application/json' },
+        body: '{}',
+      })
+        .then(response => response.json().then(body => ({ ok: response.ok, body })))
+        .then(result => {
+          if (mutation < account.mutationApplied) return
+          account.mutationApplied = mutation
+          if (result.body && typeof result.body.phase === 'string') accountApply(result.body, !result.ok)
+          else accountApply(undefined, !result.ok)
+        })
+        .catch(() => {
+          if (mutation >= account.mutationApplied) accountApply(undefined, true)
+        })
+        .finally(() => {
+          account.posting = Math.max(0, account.posting - 1)
+          if (account.posting === 0 && account.consumers !== 0) {
+            accountSetTimer(accountDelay(account.snapshot, false))
+          }
+        })
+    }
+
+    function accountAcquire(pollMs) {
+      if (account.consumers === 0) {
+        account.pollMs = pollMs
+        account.failures = 0
+        account.shortPolls = 0
+        account.consumers = 1
+        accountRead(false)
+      } else {
+        account.consumers += 1
+      }
+      return () => {
+        account.consumers -= 1
+        if (account.consumers > 0) return
+        account.consumers = 0
+        accountClearTimer()
+        if (account.controller !== null) {
+          account.controller.abort()
+          account.controller = null
+        }
+        // Fence any completion that is still queued for this teardown.
+        account.readToken += 1
+      }
+    }
+
     function useAccount(pollMs, active = true) {
-      const [status, setStatus] = useState({ phase: 'signed-out' })
+      const [state, setState] = useState(() => ({ status: account.snapshot, failed: account.failed }))
       const [busy, setBusy] = useState(false)
-      const [failed, setFailed] = useState(false)
-      const statusRef = React.useRef(status)
-      const misses = React.useRef(0)
-      statusRef.current = status
+      const mounted = React.useRef(true)
+      const actions = React.useRef(0)
+      useEffect(() => () => { mounted.current = false }, [])
       useEffect(() => {
         if (!active) return undefined
-        let stopped = false
-        let timer = 0
-        const noteMiss = () => {
-          if (statusRef.current.phase !== 'waiting') return
-          misses.current += 1
-          if (misses.current < 3) return
-          const failed = { phase: 'error', message: '' }
-          statusRef.current = failed
-          setStatus(failed)
+        const listener = () => {
+          if (!mounted.current) return
+          setState({ status: account.snapshot, failed: account.failed })
         }
-        const schedule = () => {
-          const current = statusRef.current
-          const waiting = current.phase === 'waiting'
-          const quiet = current.issue === 'quota-exhausted'
-            || (typeof current.resetsAt === 'number' && current.resetsAt > Date.now())
-          const used = typeof current.usedPercent === 'number' ? current.usedPercent : 0
-          timer = window.setTimeout(read, waiting ? 2000 : quiet ? 300000 : used >= 80 ? 30000 : pollMs)
+        listener()
+        account.subscribers.add(listener)
+        const release = accountAcquire(pollMs)
+        return () => {
+          account.subscribers.delete(listener)
+          release()
         }
-        const read = () => {
-          fetch(accountUrl('', '?refresh=1'), { headers: { accept: 'application/json' } })
-            .then(response => response.json().then(body => ({ ok: response.ok, body })).catch(() => null))
-            .then(result => {
-              if (stopped || result === null) return noteMiss()
-              const body = result.body
-              if (result.ok && body && typeof body.phase === 'string') {
-                misses.current = 0
-                statusRef.current = body
-                setStatus(body)
-                setFailed(false)
-                return
-              }
-              noteMiss()
-            })
-            .catch(() => { if (!stopped) noteMiss() })
-            .finally(() => { if (!stopped) schedule() })
-        }
-        read()
-        return () => { stopped = true; window.clearTimeout(timer) }
       }, [active, pollMs])
       const post = path => {
+        if (!mounted.current) return
+        const ticket = ++actions.current
         setBusy(true)
-        setFailed(false)
-        fetch(accountUrl(path), {
-          method: 'POST',
-          headers: { 'content-type': 'application/json', accept: 'application/json' },
-          body: '{}',
+        accountPost(path).finally(() => {
+          if (mounted.current && actions.current === ticket) setBusy(false)
         })
-          .then(response => response.json().then(body => ({ ok: response.ok, body })))
-          .then(result => {
-            if (result.body && typeof result.body.phase === 'string') {
-              statusRef.current = result.body
-              setStatus(result.body)
-            }
-            setFailed(!result.ok)
-          })
-          .catch(() => setFailed(true))
-          .finally(() => setBusy(false))
       }
-      return { status, busy, failed, post }
+      const retry = () => {
+        account.failures = 0
+        account.shortPolls = 0
+        accountClearTimer()
+        accountRead(true)
+      }
+      return { status: state.status, busy, failed: state.failed, post, retry }
     }
 
     function buttonStyle(primary) {
@@ -187,10 +336,12 @@ window.__ModuleLoader__.load({
     }
 
     function LoginCard({ t }) {
-      const { status, busy, failed, post } = useAccount(60000)
+      const { status, busy, failed, post, retry } = useAccount(60000)
       const [copied, setCopied] = useState(false)
       const phase = status.phase || 'signed-out'
-      const percent = formatPercent(status.remainingPercent)
+      // A failed read leaves the last snapshot for context, but a stale percentage
+      // must never be rendered as the current one.
+      const percent = status.usageUnavailable === true ? '' : formatPercent(status.remainingPercent)
       const children = [h('strong', { key: 'title', style: { fontSize: 14 } }, t('title'))]
       if (phase === 'waiting') {
         children.push(
@@ -216,6 +367,40 @@ window.__ModuleLoader__.load({
             }, t('cancel')),
           ]),
         )
+      } else if (status.reauthorizationRequired) {
+        // A retirement outranks a displayable credit figure: the page must
+        // offer the new authorization instead of looking healthy.
+        children.push(
+          h('p', { key: 'hint', style: hintStyle() }, t('reauthorize')),
+          h('button', {
+            key: 'start', type: 'button', style: buttonStyle(true), disabled: busy,
+            onClick: () => post('/login'),
+          }, busy ? t('signing-in') : t('reauthorize-action')),
+        )
+      } else if (phase === 'checking') {
+        children.push(h('p', { key: 'hint', style: hintStyle() }, failed ? t('verify-failed') : t('checking')))
+        if (failed) {
+          children.push(h('button', {
+            key: 'check', type: 'button', style: buttonStyle(true), disabled: busy,
+            onClick: () => retry(),
+          }, t('retry-check')))
+        }
+      } else if (phase === 'reading-credit') {
+        children.push(h('p', { key: 'hint', style: hintStyle() }, t('reading-credit')))
+      } else if (phase === 'unverified') {
+        children.push(
+          h('p', { key: 'hint', style: hintStyle() }, t('verify-failed')),
+          h('div', { key: 'actions', style: rowStyle() }, [
+            h('button', {
+              key: 'check', type: 'button', style: buttonStyle(true), disabled: busy,
+              onClick: () => retry(),
+            }, t('retry-check')),
+            h('button', {
+              key: 'relogin', type: 'button', style: buttonStyle(false), disabled: busy,
+              onClick: () => post('/login'),
+            }, busy ? t('signing-in') : t('sign-in-again')),
+          ]),
+        )
       } else if (phase === 'signed-in') {
         const detail = percent === ''
           ? (status.usageUnavailable ? t('usage-unavailable') : '')
@@ -225,23 +410,21 @@ window.__ModuleLoader__.load({
         // honors would otherwise leave no way back in from this page.
         children.push(
           h('div', { key: 'actions', style: rowStyle() }, [
+            ...status.usageUnavailable === true
+              ? [h('button', {
+                key: 'check', type: 'button', style: buttonStyle(false), disabled: busy,
+                onClick: () => retry(),
+              }, t('retry-check'))]
+              : [],
             h('button', {
               key: 'relogin', type: 'button', style: buttonStyle(false), disabled: busy,
               onClick: () => post('/login'),
             }, busy ? t('signing-in') : t('sign-in-again')),
           ]),
         )
-      } else if (status.reauthorizationRequired) {
-        children.push(
-          h('p', { key: 'hint', style: hintStyle() }, t('reauthorize')),
-          h('button', {
-            key: 'start', type: 'button', style: buttonStyle(true), disabled: busy,
-            onClick: () => post('/login'),
-          }, busy ? t('signing-in') : t('reauthorize-action')),
-        )
       } else {
         children.push(
-          h('p', { key: 'hint', style: hintStyle() }, failed ? t('login-failed') : phase === 'error' && status.message ? status.message : t('signed-out')),
+          h('p', { key: 'hint', style: hintStyle() }, failed && phase === 'checking' ? t('verify-failed') : failed ? t('login-failed') : phase === 'error' && status.message ? status.message : t('signed-out')),
           h('button', {
             key: 'start', type: 'button', style: buttonStyle(true), disabled: busy,
             onClick: () => post('/login'),
@@ -278,7 +461,7 @@ window.__ModuleLoader__.load({
 
     function QuotaDock({ t, app, sessionId }) {
       const grokSelected = useGrokRoute(app, sessionId)
-      const { status, post } = useAccount(60000, grokSelected)
+      const { status, failed, post, retry } = useAccount(60000, grokSelected)
       const [open, setOpen] = useState(false)
       const rootRef = React.useRef(null)
       useEffect(() => {
@@ -296,17 +479,30 @@ window.__ModuleLoader__.load({
         }
       }, [open])
       if (!grokSelected) return null
-      const percent = formatPercent(status.remainingPercent)
+      // A failed read leaves the last snapshot for context, but a stale percentage
+      // must never be rendered as the current one.
+      const percent = status.usageUnavailable === true ? '' : formatPercent(status.remainingPercent)
       const reset = typeof status.resetsAt === 'number' ? t('reset-at', { time: formatClock(status.resetsAt) }) : ''
-      const summary = status.issue === 'quota-exhausted'
-        ? t('quota-exhausted')
-        : status.phase === 'waiting'
-          ? t('dock-waiting')
-          : percent !== ''
-            ? t('remaining', { percent })
-            : status.reauthorizationRequired || status.phase !== 'signed-in'
+      // Authorization comes first: a signed-out or retired grant must surface
+      // its sign-in action even when a stale percentage is still present.
+      const needsAction = status.reauthorizationRequired === true
+        || status.phase === 'signed-out'
+        || status.phase === 'error'
+      const summary = status.phase === 'checking'
+        ? (failed ? t('verify-failed') : t('checking'))
+        : status.phase === 'reading-credit'
+          ? t('reading-credit')
+          : status.phase === 'unverified'
+            ? t('retry-check')
+            : needsAction
               ? (status.reauthorizationRequired ? t('reauthorize-action') : t('dock-sign-in'))
-              : status.usageUnavailable ? t('usage-unavailable') : ''
+              : status.phase === 'waiting'
+                ? t('dock-waiting')
+                : status.issue === 'quota-exhausted'
+                  ? t('quota-exhausted')
+                  : percent !== ''
+                    ? t('remaining', { percent })
+                    : status.usageUnavailable ? t('usage-unavailable') : ''
       if (summary === '') return null
       const rows = [
         ['plan', t('title'), status.plan],
@@ -328,7 +524,8 @@ window.__ModuleLoader__.load({
           'aria-haspopup': 'dialog', 'aria-expanded': open,
           'aria-label': `${t('dock-label')} ${summary}${reset === '' ? '' : ` · ${reset}`}`,
           onClick: () => {
-            if (status.phase !== 'signed-in' && status.issue !== 'quota-exhausted') post('/login')
+            if (status.phase === 'unverified' || status.usageUnavailable === true || (failed && status.phase === 'checking')) retry()
+            else if (needsAction) post('/login')
             else setOpen(value => !value)
           },
         }, [
