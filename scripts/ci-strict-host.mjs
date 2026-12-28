@@ -44,15 +44,15 @@ const PRIOR_RELEASES = [
   '0.2.2-rc.1', '0.2.2-rc.3', '0.2.2-rc.5',
   '0.3.0-rc.1', '0.3.0-rc.3', '0.3.0-rc.4',
 ]
-const VERIFIED_RELEASES = [...PRIOR_RELEASES, '0.3.0-rc.5'].sort()
+const VERIFIED_RELEASES = [...PRIOR_RELEASES, '0.3.0-rc.5', '0.4.0-rc.1'].sort()
 const ADMITTED_VERSIONS = [
   '0.2.1-rc.2', '0.2.1-rc.3', '0.2.1-rc.4', '0.2.1-rc.5',
   '0.2.2-rc.1', '0.2.2-rc.2', '0.2.2-rc.3', '0.2.2-rc.4', '0.2.2-rc.5',
-  '0.3.0-rc.1', '0.3.0-rc.3', '0.3.0-rc.4', '0.3.0-rc.5', '0.3.0',
+  '0.3.0-rc.1', '0.3.0-rc.3', '0.3.0-rc.4', '0.3.0-rc.5', '0.3.0', '0.4.0-rc.1',
 ]
 const REJECTED_VERSIONS = [
   '0.1.5-rc.3', '0.1.7-rc.2', '0.2.0-rc.2', '0.2.1-rc.1', '0.2.1-alpha.5',
-  '0.2.2-alpha.3', '0.2.3-rc.1', '0.3.1-rc.1', '0.4.0-alpha.1',
+  '0.2.2-alpha.3', '0.2.3-rc.1', '0.3.1-rc.1', '0.4.0-alpha.1', '0.4.0-rc.2', '0.4.0', '0.4.1',
 ]
 const LICENSE_SHA256 = '3604cc73ccb1f5f316f94df35fef7adb4b4f8b73faa94071f18368139a474101'
 
@@ -198,7 +198,7 @@ function npmPack() {
   const tgz = join(packDir, parsed[0].filename)
   return { tgz, packDir }
 }
-function createMock(portRef) {
+function createMock(portRef, { apiBackend = 'responses', delayMs = 400, chatText = 'CI_STRICT_CHAT_OK', responseText = 'CI_STRICT_PROBE_OK' } = {}) {
   const events = []
   const bodiesDir = join(portRef.tmp, 'smoke-bodies')
   mkdirSync(bodiesDir, { recursive: true })
@@ -210,8 +210,17 @@ function createMock(portRef) {
     for (const frame of frames) res.write(`data: ${typeof frame === 'string' ? frame : JSON.stringify(frame)}\n\n`)
     res.end()
   }
-  const delayMs = 400
   let modelsReleasedAt = null
+  const releaseModels = (res) => {
+    modelsReleasedAt = Date.now()
+    record({ event: 'models_release', ts: new Date(modelsReleasedAt).toISOString() })
+    const model = {
+      id: 'grok-4.7', model: 'grok-4.7', name: 'Grok 4.7', context_window: 256000, max_output_tokens: 64000,
+      reasoning_effort: 'high', reasoning_efforts: [{ id: 'off' }, { id: 'low' }, { id: 'medium' }, { id: 'high', default: true }, { id: 'xhigh' }],
+      ...(apiBackend === 'responses' ? { api_backend: 'responses' } : {}),
+    }
+    sendJson(res, 200, { data: [model] })
+  }
   const server = http.createServer((req, res) => {
     const chunks = []
     req.on('data', c => chunks.push(c))
@@ -236,19 +245,16 @@ function createMock(portRef) {
         return
       }
       if (req.method === 'GET' && url.pathname === '/v1/models') {
-        record({ event: 'request', method: 'GET', path: url.pathname, response: 'models_delayed', delayMs, declaredApiBackend: 'responses' })
-        setTimeout(() => {
-          modelsReleasedAt = Date.now()
-          record({ event: 'models_release', ts: new Date(modelsReleasedAt).toISOString() })
-          sendJson(res, 200, { data: [{ id: 'grok-4.7', model: 'grok-4.7', name: 'Grok 4.7', context_window: 256000, max_output_tokens: 64000, api_backend: 'responses', reasoning_effort: 'high', reasoning_efforts: [{ id: 'off' }, { id: 'low' }, { id: 'medium' }, { id: 'high', default: true }, { id: 'xhigh' }] }] })
-        }, delayMs)
+        record({ event: 'request', method: 'GET', path: url.pathname, response: delayMs > 0 ? 'models_delayed' : 'models', delayMs, declaredApiBackend: apiBackend ?? null })
+        if (delayMs > 0) setTimeout(() => releaseModels(res), delayMs)
+        else releaseModels(res)
         return
       }
       if (req.method === 'POST' && url.pathname === '/v1/responses') {
         const input = Array.isArray(body?.input) ? body.input : []
         const systemText = input.filter(item => item?.type === 'message' && item.role === 'system').map(item => contentText(item.content)).join('\n')
         const isTitle = /Create a concise title/iu.test(systemText) || input.some(item => /Create a concise title/iu.test(contentText(item?.content)))
-        const text = isTitle ? 'CI_STRICT_PROBE_TITLE' : 'CI_STRICT_PROBE_OK'
+        const text = isTitle ? 'CI_STRICT_PROBE_TITLE' : responseText
         record({ event: 'request', method: 'POST', path: url.pathname, response: isTitle ? 'title' : 'probe_answer', bodyShape: { hasInput: Array.isArray(body?.input), hasMessages: Array.isArray(body?.messages), model: body?.model, stream: body?.stream, inputLength: input.length } })
         writeFileSync(join(bodiesDir, `probe-${seq + 1}.json`), `${JSON.stringify(body, null, 2)}\n`)
         sendSse(res, [
@@ -258,8 +264,19 @@ function createMock(portRef) {
         return
       }
       if (req.method === 'POST' && url.pathname === '/v1/chat/completions') {
-        record({ event: 'request', method: 'POST', path: url.pathname, response: 'unexpected_chat', bodyShape: { hasMessages: Array.isArray(body?.messages), hasInput: Array.isArray(body?.input), model: body?.model } })
-        sendJson(res, 404, { error: { message: 'unexpected chat route in responses probe' } })
+        const messages = Array.isArray(body?.messages) ? body.messages : []
+        const systemText = messages.filter(item => item?.role === 'system').map(item => contentText(item.content)).join('\n')
+        const isTitle = /Create a concise title/iu.test(systemText) || messages.some(item => /Create a concise title/iu.test(contentText(item?.content)))
+        const text = isTitle ? 'CI_STRICT_CHAT_TITLE' : chatText
+        record({ event: 'request', method: 'POST', path: url.pathname, response: isTitle ? 'title' : 'probe_answer', bodyShape: { hasMessages: Array.isArray(body?.messages), hasInput: Array.isArray(body?.input), model: body?.model, stream: body?.stream, messagesLength: messages.length } })
+        writeFileSync(join(bodiesDir, `probe-${seq + 1}.json`), `${JSON.stringify(body, null, 2)}\n`)
+        const id = `chatcmpl_probe_${seq}`
+        const created = Math.floor(Date.now() / 1e3)
+        res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8', 'cache-control': 'no-cache', connection: 'keep-alive' })
+        res.write(`data: ${JSON.stringify({ id, object: 'chat.completion.chunk', created, model: 'grok-4.7', choices: [{ index: 0, delta: { content: text }, finish_reason: null }] })}\n\n`)
+        res.write(`data: ${JSON.stringify({ id, object: 'chat.completion.chunk', created, model: 'grok-4.7', choices: [{ index: 0, delta: {}, finish_reason: 'stop' }], usage: { prompt_tokens: 24, completion_tokens: 6, total_tokens: 30 } })}\n\n`)
+        res.write('data: [DONE]\n\n')
+        res.end()
         return
       }
       record({ event: 'request', method: req.method, path: url.pathname, response: 'not_found' })
@@ -268,7 +285,6 @@ function createMock(portRef) {
   })
   return { server, events, getModelsReleasedAt: () => modelsReleasedAt, delayMs }
 }
-
 const args = parseArgs(process.argv.slice(2))
 const version = args.version
 const pin = HOST_PINS[version]
@@ -297,12 +313,24 @@ try {
   const badFamily = dshFamily.filter(pkg => pkg.version !== version)
   if (badFamily.length > 0) problems.push(`non-exact dsh family packages: ${badFamily.slice(0, 5).map(p => `${p.name}@${p.version}`).join(', ')}`)
   if (dshFamily.length < 350) problems.push(`dsh family package count unexpectedly low: ${dshFamily.length}`)
+  const expectedCordis = version === '0.4.0-rc.1' ? '4.3.0' : '4.2.1'
+  const expectedSchemastery = version === '0.4.0-rc.1' ? '3.21.0' : '3.20.1'
   const cordisCopies = packages.filter(pkg => pkg.name === '@deepseek-ai/cordis')
-  if (cordisCopies.length !== 1 || cordisCopies[0].version !== '4.2.1') problems.push(`cordis copies must be single 4.2.1: ${cordisCopies.map(p => `${p.version}@${p.path}`).join(', ')}`)
+  if (cordisCopies.length !== 1 || cordisCopies[0].version !== expectedCordis) problems.push(`cordis copies must be single ${expectedCordis}: ${cordisCopies.map(p => `${p.version}@${p.path}`).join(', ')}`)
   const schemasteryCopies = packages.filter(pkg => pkg.name === '@deepseek-ai/schemastery')
-  if (schemasteryCopies.length !== 1) problems.push(`schemastery copies expected 1, got ${schemasteryCopies.length}`)
+  if (schemasteryCopies.length !== 1 || schemasteryCopies[0].version !== expectedSchemastery) problems.push(`schemastery copies must be single ${expectedSchemastery}, got ${schemasteryCopies.map(p => `${p.version}@${p.path}`).join(', ') || '(none)'}`)
   const cordisDirs = findCordisDirs(hostModules)
   if (cordisDirs.length !== 1) problems.push(`cordis package dirs expected 1, got ${cordisDirs.length}`)
+  const hostExtras = {}
+  if (version === '0.4.0-rc.1') {
+    const cosmokitCopies = packages.filter(pkg => pkg.name === '@deepseek-ai/cosmokit')
+    if (cosmokitCopies.length !== 1 || cosmokitCopies[0].version !== '1.11.0') problems.push(`cosmokit copies must be single 1.11.0: ${cosmokitCopies.map(p => `${p.version}@${p.path}`).join(', ')}`)
+    const piAiPkg = join(hostModules, '@earendil-works', 'pi-ai', 'package.json')
+    const piAiVersion = existsSync(piAiPkg) ? JSON.parse(readFileSync(piAiPkg, 'utf8')).version : null
+    if (piAiVersion !== '1.12.0') problems.push(`pi-ai version must be 1.12.0, got ${piAiVersion}`)
+    hostExtras.cosmokitCopies = cosmokitCopies.map(p => ({ version: p.version, path: p.path }))
+    hostExtras.piAiVersion = piAiVersion
+  }
   result.host = {
     version: hostPkg.version,
     packageJsonSha256: hostPkgSha,
@@ -311,9 +339,12 @@ try {
     expectedIntegrity: pin.integrity,
     dshFamilyPackageCount: dshFamily.length,
     deepseekPackageCount: packages.length,
+    expectedCordis,
+    expectedSchemastery,
     cordisCopies: cordisCopies.map(p => ({ version: p.version, path: p.path })),
     schemasteryCopies: schemasteryCopies.map(p => ({ version: p.version, path: p.path })),
     cordisDirCount: cordisDirs.length,
+    ...hostExtras,
   }
 
   // 2. Manifest declaration and real installed Host gate (no exemptions)
@@ -324,7 +355,15 @@ try {
   const releaseKeys = Object.keys(releases).sort()
   if (JSON.stringify(releaseKeys) !== JSON.stringify(VERIFIED_RELEASES)) problems.push(`manifest dshReleases keys ${JSON.stringify(releaseKeys)} != ${JSON.stringify(VERIFIED_RELEASES)}`)
   if (releases['0.3.0-rc.5'] !== 'compatible') problems.push('manifest does not explicitly declare 0.3.0-rc.5 compatible')
+  if (releases['0.4.0-rc.1'] !== 'compatible') problems.push('manifest does not explicitly declare 0.4.0-rc.1 compatible')
   if (releases['0.4.0-alpha.1'] !== undefined) problems.push('alpha must not be declared')
+  if (typeof manifest.dsh?.compatibility?.dsh !== 'string' || manifest.dsh.compatibility.dsh.length === 0) problems.push('manifest compatibility.dsh is empty')
+  const dshPeers = Object.keys(manifest.peerDependencies ?? {}).filter(name => name.startsWith('@deepseek-ai/dsh-'))
+  if (dshPeers.length !== 5) problems.push(`manifest must keep exactly 5 @deepseek-ai/dsh-* peers, got ${dshPeers.length}`)
+  for (const name of dshPeers) {
+    if (manifest.peerDependencies[name] !== manifest.dsh?.compatibility?.dsh) problems.push(`manifest peer ${name} does not match compatibility.dsh`)
+  }
+  if (manifest.peerDependencies?.['@deepseek-ai/cordis'] !== '^4.0.1') problems.push(`manifest Cordis peer must remain ^4.0.1, got ${manifest.peerDependencies?.['@deepseek-ai/cordis']}`)
   const bootEntry = join(hostModules, '@deepseek-ai', 'dsh-app-boot', 'lib', 'index.js')
   const { evaluatePluginCompatibility } = await import(pathToFileURL(bootEntry).href)
   if (typeof evaluatePluginCompatibility !== 'function') throw new Error('installed Host dsh-app-boot has no gate')
@@ -362,40 +401,56 @@ try {
   const badPaths = [...tarFiles.keys()].filter(path => /^package\/(?:tests|scripts|\.github|\.git|\.tmp)\//u.test(path))
   if (badPaths.length > 0) problems.push(`pack contains forbidden paths: ${badPaths.slice(0, 5).join(', ')}`)
   if (tarFiles.size !== 75) problems.push(`pack file count ${tarFiles.size} != 75`)
+  const expectedPluginSha256 = args['expected-plugin-sha256'] ?? null
+  const sha256MatchesExpected = expectedPluginSha256 === null ? null : packSha === expectedPluginSha256
+  if (expectedPluginSha256 !== null && !sha256MatchesExpected) {
+    throw new Error(`pack sha256 ${packSha} != expected ${expectedPluginSha256}; refusing to install or smoke an unbound tarball`)
+  }
   result.pack = {
     bytes: tgzBuf.length, files: tarFiles.size, sha256: packSha, sha1: sha1(tgzBuf), sri: sri(tgzBuf),
     licenseSha256: licenseHash,
     privatePathHits: badPaths.length,
     filenameVersionCheck: basename(packed.tgz).includes(manifest.version),
+    expectedSha256: expectedPluginSha256,
+    sha256MatchesExpected,
   }
   if (basename(packed.tgz) !== `dsh-llm-xai-oauth-${manifest.version}.tgz`) problems.push(`pack filename ${basename(packed.tgz)} does not match manifest version ${manifest.version}`)
-  const profileRoot = join(tempRoot, 'install', 'profiles', 'headless')
-  const profileTmp = join(tempRoot, 'install')
-  mkdirSync(profileRoot, { recursive: true })
-  const tgzCopy = join(profileTmp, 'plugin.tgz')
+  const installRoot = join(tempRoot, 'install-home')
+  const installHome = join(installRoot, 'home')
+  const installDshHome = join(installRoot, 'dsh-home')
+  const installTmp = join(installRoot, 'tmp')
+  for (const d of [installHome, installDshHome, installTmp, join(installHome, '.config'), join(installHome, '.cache'), join(installHome, '.local', 'share'), join(installHome, '.local', 'state'), join(installHome, '.grok-bridge')]) mkdirSync(d, { recursive: true })
+  const hostBin = join(hostModules, '@deepseek-ai', 'dsh', 'lib', 'bin.js')
+  const tgzCopy = join(installRoot, 'plugin.tgz')
   writeFileSync(tgzCopy, tgzBuf)
-  writeFileSync(join(profileRoot, 'package.json'), `${JSON.stringify({
-    name: 'dsh-profile-headless',
-    private: true,
-    dependencies: { 'dsh-llm-xai-oauth': `file:${relative(profileRoot, tgzCopy).split(sep).join('/')}` },
-    dsh: { profile: { bundles: ['@deepseek-ai/dsh-base', '@deepseek-ai/dsh-headless', 'dsh-llm-xai-oauth'] } },
-  }, null, 2)}\n`)
-  writeFileSync(join(profileRoot, 'cordis.yml'), '[]\n')
-  const installResult = spawnSync('npm', ['install', '--legacy-peer-deps', '--no-audit', '--no-fund', '--package-lock=false', '--ignore-scripts'], {
-    cwd: profileRoot, encoding: 'utf8', shell: IS_WIN, timeout: 180_000,
+  const installEnv = cleanBaseEnv(installHome, installDshHome, installTmp)
+  // Real strict Host plugin installation: the installed Host plugin manager
+  // (pnpm) resolves every peer; no --force, --legacy-peer-deps or version exemption.
+  const installResult = await runNode([hostBin, 'plugin', '--profile', 'headless', 'add', tgzCopy], {
+    cwd: installRoot, env: installEnv, timeout: 180_000,
   })
-  if (installResult.error) throw installResult.error
-  if (installResult.status !== 0) problems.push(`profile npm install exited ${installResult.status}: ${String(installResult.stderr).slice(0, 800)}`)
+  const installLog = `${installResult.stdout ?? ''}${installResult.stderr ?? ''}`
+  if (installResult.code !== 0) problems.push(`strict dsh plugin add exited ${installResult.code}: ${installLog.slice(0, 1200)}`)
+  if (/--force|--legacy-peer-deps|--allow-version/iu.test(installLog)) problems.push('strict install log records a peer/version bypass')
+  const profilesRoot = join(installDshHome, 'profiles')
+  const profileRoot = join(profilesRoot, 'headless')
+  const profileManifestPath = join(profileRoot, 'package.json')
+  const profileManifest = existsSync(profileManifestPath) ? JSON.parse(readFileSync(profileManifestPath, 'utf8')) : null
+  if (profileManifest === null) problems.push('strict install did not create the headless profile manifest')
   const installedDir = join(profileRoot, 'node_modules', 'dsh-llm-xai-oauth')
   const installedFiles = existsSync(installedDir) ? listFiles(installedDir) : new Map()
   const onlyTgz = [...tarFiles.keys()].filter(key => !installedFiles.has(key.replace(/^package\//u, '')))
   const onlyInstalled = [...installedFiles.keys()].filter(key => !tarFiles.has(`package/${key}`))
   const mismatches = [...tarFiles.keys()].filter(key => installedFiles.has(key.replace(/^package\//u, '')) && installedFiles.get(key.replace(/^package\//u, '')) !== tarFiles.get(key))
   if (onlyTgz.length || onlyInstalled.length || mismatches.length) problems.push(`packed file mismatch: onlyTgz=${onlyTgz.length} onlyInstalled=${onlyInstalled.length} mismatches=${mismatches.length}`)
-  const profileCordisDirs = findCordisDirs(join(profileRoot, 'node_modules'))
+  const profileCordisDirs = existsSync(profileRoot) ? findCordisDirs(join(profileRoot, 'node_modules')) : []
   if (profileCordisDirs.length !== 0) problems.push(`profile has ${profileCordisDirs.length} Cordis package copy/copies`)
   const installedPkg = existsSync(join(installedDir, 'package.json')) ? JSON.parse(readFileSync(join(installedDir, 'package.json'), 'utf8')) : null
   if (installedPkg?.version !== manifest.version) problems.push(`installed plugin version ${installedPkg?.version} != ${manifest.version}`)
+  const profileManifestDependency = profileManifest?.dependencies?.['dsh-llm-xai-oauth'] ?? null
+  if (typeof profileManifestDependency !== 'string' || !profileManifestDependency.startsWith('file:')) problems.push(`profile dependency must record the local tgz, got ${JSON.stringify(profileManifestDependency)}`)
+  const profileBundles = profileManifest?.dsh?.profile?.bundles ?? []
+  if (!profileBundles.includes('dsh-llm-xai-oauth')) problems.push(`profile bundles omit dsh-llm-xai-oauth: ${JSON.stringify(profileBundles)}`)
   result.packedInstall = {
     packFilename: basename(packed.tgz),
     tgzFiles: tarFiles.size,
@@ -406,97 +461,162 @@ try {
     profileCordisPackageDirs: profileCordisDirs.length,
     installedPluginVersion: installedPkg?.version ?? null,
     compatibilityFilePresent: existsSync(join(profileRoot, 'compatibility.json')),
+    installCommand: [NODE, hostBin, 'plugin', '--profile', 'headless', 'add', tgzCopy],
+    installExitCode: installResult.code,
+    installLogTail: installLog.slice(-1200),
+    profileManifestDependency,
+    profileBundles,
   }
   if (existsSync(join(profileRoot, 'compatibility.json'))) problems.push('profile carries a compatibility exemptions file')
 
   // 4. --dump-config on a fresh profile copy
   const dumpHome = join(tempRoot, 'dump-home')
   const dumpDshHome = join(dumpHome, '.dsh')
-  cpSync(join(tempRoot, 'install', 'profiles'), join(dumpDshHome, 'profiles'), { recursive: true })
+  cpSync(profilesRoot, join(dumpDshHome, 'profiles'), { recursive: true })
   const dumpEnv = cleanBaseEnv(join(dumpHome, 'user'), dumpDshHome, join(dumpHome, 'tmp'))
   for (const d of [dumpEnv.HOME, dumpEnv.DSH_HOME, dumpEnv.TMPDIR, join(dumpEnv.HOME, '.config'), join(dumpEnv.HOME, '.cache'), join(dumpEnv.HOME, '.local', 'share'), join(dumpEnv.HOME, '.local', 'state'), join(dumpEnv.HOME, '.grok-bridge')]) mkdirSync(d, { recursive: true })
-  const dumpRun = await runNode([join(hostModules, '@deepseek-ai', 'dsh', 'lib', 'bin.js'), '--profile', 'headless', '--dump-config'], { cwd: tempRoot, env: dumpEnv, timeout: 60_000 })
+  const dumpRun = await runNode([hostBin, '--profile', 'headless', '--dump-config'], { cwd: tempRoot, env: dumpEnv, timeout: 60_000 })
   const dumpHasBundle = dumpRun.stdout.includes('# == dsh-llm-xai-oauth')
   const dumpHasPlugin = dumpRun.stdout.includes('- id: llm-xai-oauth')
   if (dumpRun.code !== 0 || !dumpHasBundle || !dumpHasPlugin) problems.push(`dump-config failed code=${dumpRun.code} hasBundle=${dumpHasBundle} hasPlugin=${dumpHasPlugin}`)
   result.dumpConfig = { exitCode: dumpRun.code, hasBundle: dumpHasBundle, hasPlugin: dumpHasPlugin, stderrBytes: Buffer.byteLength(dumpRun.stderr), stderr: dumpRun.stderr.slice(0, 500) }
 
-  // 5. Packed real Host headless smoke against a loopback-only API mock
-  const smokeRoot = join(tempRoot, 'smoke')
-  const home = join(smokeRoot, 'home')
-  const dshHome = join(smokeRoot, 'dsh-home')
-  const cwd = join(smokeRoot, 'cwd')
-  const tmp = join(smokeRoot, 'tmp')
-  for (const d of [home, dshHome, cwd, tmp, join(home, '.config'), join(home, '.cache'), join(home, '.local', 'share'), join(home, '.local', 'state'), join(home, '.grok-bridge')]) mkdirSync(d, { recursive: true })
-  cpSync(join(tempRoot, 'install', 'profiles'), join(dshHome, 'profiles'), { recursive: true })
-  writeFileSync(join(home, '.grok-bridge', 'auth.json'), `${JSON.stringify({
-    access_token: 'synthetic-ci-strict-probe-access-not-real', refresh_token: null,
-    expires_at: Date.now() + 3_600_000, token_type: 'Bearer',
-  }, null, 2)}\n`, { mode: 0o600 })
-  mock = createMock({ tmp })
-  await new Promise(resolve => mock.server.listen(0, '127.0.0.1', resolve))
-  const port = mock.server.address().port
-  const patchPath = join(smokeRoot, 'patch.yml')
-  writeFileSync(patchPath, `# strict packed candidate smoke overlay (no apiBackend field)\n- id: agent-default-model\n  config:\n    provider: xai\n    model: grok-4.7\n    reasoningEffort: high\n- id: llm-xai-oauth\n  config:\n    baseURL: http://127.0.0.1:${port}/v1\n    clientVersion: 1.0.98\n    clientMode: cli\n    reasoningEffort: high\n    models:\n      - id: grok-4.7\n        name: Grok 4.7\n        contextWindow: 256000\n        maxTokens: 64000\n        reasoningEfforts:\n          - off\n          - low\n          - medium\n          - high\n          - xhigh\n`)
-  const guardLog = join(smokeRoot, 'guard.log')
-  const smokeEnv = cleanBaseEnv(home, dshHome, tmp)
-  Object.assign(smokeEnv, {
-    GROK_UPSTREAM_BASE: `http://127.0.0.1:${port}/v1`,
-    GROK_OAUTH_BASE: `http://127.0.0.1:${port}/oauth`,
-    GROK_OAUTH_TOKEN_PATH: '/oauth2/token',
-    GROK_OAUTH_DEVICE_PATH: '/oauth2/device/code',
-    CI_NET_GUARD_LOG: guardLog,
-    NODE_OPTIONS: `--require ${GUARD.split(sep).join('/')}`,
-  })
-  const smokeRun = await runNode([join(hostModules, '@deepseek-ai', 'dsh', 'lib', 'bin.js'), '--profile', 'headless', '--patch', patchPath, '--json', 'Reply with CI_STRICT_PROBE_OK'], { cwd, env: smokeEnv, timeout: 150_000 })
-  const mockEvents = [...mock.events]
-  const mockModelsReleasedAt = mock.getModelsReleasedAt()
-  const mockDelayMs = mock.delayMs
-  await new Promise(resolve => setTimeout(resolve, 200))
-  mock.server.closeAllConnections?.()
-  await new Promise(resolve => mock.server.close(resolve))
-  mock = null
-  const parsed = []
-  for (const line of smokeRun.stdout.split('\n').filter(Boolean)) { try { parsed.push(JSON.parse(line)) } catch { /* diagnostics */ } }
-  const final = parsed.filter(event => event.type === 'final').at(-1)
-  const stepUsages = parsed.filter(event => event.type === 'status' && event.phase === 'step_end').map(event => ({ turn: event.turn, step: event.step, usage: event.usage }))
-  const events = mockEvents
-  const modelRequests = events.filter(e => e.event === 'request' && e.path === '/v1/models')
-  const responsePosts = events.filter(e => e.event === 'request' && e.method === 'POST' && e.path === '/v1/responses')
-  const chatPosts = events.filter(e => e.event === 'request' && e.method === 'POST' && e.path === '/v1/chat/completions')
-  const mainPosts = responsePosts.filter(e => e.response !== 'title')
-  const firstMain = mainPosts[0]
-  const firstAfterRelease = firstMain !== undefined && mockModelsReleasedAt !== null && Date.parse(firstMain.ts) >= mockModelsReleasedAt
-  const guardEntries = existsSync(guardLog) ? readFileSync(guardLog, 'utf8').split('\n').filter(Boolean).map(line => { try { return JSON.parse(line) } catch { return { kind: 'unparsable' } } }) : []
-  const guardBlocked = guardEntries.filter(entry => entry.blocked === true)
-  const smokeProblems = []
-  if (smokeRun.code !== 0) smokeProblems.push(`Host exit ${smokeRun.code}${smokeRun.error ? ` (${smokeRun.error})` : ''}`)
-  if (typeof final?.text !== 'string' || !final.text.includes('CI_STRICT_PROBE_OK')) smokeProblems.push('visible probe token missing')
-  if (chatPosts.length !== 0) smokeProblems.push(`expected 0 Chat POST, got ${chatPosts.length}`)
-  if (mainPosts.length < 1) smokeProblems.push('no main Responses POST')
-  if (!responsePosts.every(p => p.bodyShape?.hasInput && !p.bodyShape?.hasMessages)) smokeProblems.push('Responses POST body shape not input-only')
-  if (modelRequests.length !== 1) smokeProblems.push(`models GET count ${modelRequests.length} != 1`)
-  if (!firstAfterRelease) smokeProblems.push('first main POST happened before delayed /models release')
-  if (guardBlocked.length !== 0) smokeProblems.push(`network guard blocked ${guardBlocked.length} non-loopback request(s)`)
-  if (smokeRun.stderr.trim().length > 0 && smokeRun.code !== 0) smokeProblems.push(`stderr: ${smokeRun.stderr.slice(0, 400)}`)
-  problems.push(...smokeProblems.map(message => `smoke: ${message}`))
-  result.smoke = {
-    command: [NODE, join(hostModules, '@deepseek-ai', 'dsh', 'lib', 'bin.js'), '--profile', 'headless', '--patch', patchPath, '--json', 'Reply with CI_STRICT_PROBE_OK'],
-    exitCode: smokeRun.code, signal: smokeRun.signal, error: smokeRun.error, timedOut: smokeRun.timedOut === true,
-    finalText: typeof final?.text === 'string' ? final.text : null,
-    installedPluginVersion: installedPkg?.version ?? null,
-    modelsRequestCount: modelRequests.length, modelsDelayMs: mockDelayMs,
-    modelsReleasedAt: mockModelsReleasedAt === null ? null : new Date(mockModelsReleasedAt).toISOString(),
-    responsePostCount: responsePosts.length, mainResponsePostCount: mainPosts.length, chatPostCount: chatPosts.length,
-    firstMainPostAfterModelsRelease: firstAfterRelease,
-    firstMainPostShape: firstMain?.bodyShape ?? null,
-    stepUsages,
-    guardEntries: guardEntries.length, guardBlocked: guardBlocked.length,
-    stderr: smokeRun.stderr.slice(0, 1200),
-    problems: smokeProblems,
+  // 4b. Minimal real TUI and Web profile composition (settings surface boundary)
+  result.profiles = []
+  for (const profileName of ['tui', 'web']) {
+    const pRoot = join(tempRoot, `profile-${profileName}`)
+    const pHome = join(pRoot, 'home')
+    const pDsh = join(pRoot, 'dsh')
+    const pTmp = join(pRoot, 'tmp')
+    for (const d of [pHome, pDsh, pTmp, join(pHome, '.config'), join(pHome, '.cache'), join(pHome, '.local', 'share'), join(pHome, '.local', 'state'), join(pHome, '.grok-bridge')]) mkdirSync(d, { recursive: true })
+    const pEnv = cleanBaseEnv(pHome, pDsh, pTmp)
+    const pInstall = await runNode([hostBin, 'plugin', '--profile', profileName, 'add', tgzCopy], { cwd: pRoot, env: pEnv, timeout: 180_000 })
+    const pLog = `${pInstall.stdout ?? ''}${pInstall.stderr ?? ''}`
+    if (pInstall.code !== 0) problems.push(`${profileName} strict dsh plugin add exited ${pInstall.code}: ${pLog.slice(0, 800)}`)
+    if (/--force|--legacy-peer-deps|--allow-version/iu.test(pLog)) problems.push(`${profileName} strict install log records a peer/version bypass`)
+    const pManifestPath = join(pDsh, 'profiles', profileName, 'package.json')
+    const pManifest = existsSync(pManifestPath) ? JSON.parse(readFileSync(pManifestPath, 'utf8')) : null
+    if (pManifest === null) problems.push(`${profileName} profile manifest missing after strict install`)
+    const pBundles = pManifest?.dsh?.profile?.bundles ?? []
+    if (!pBundles.includes('dsh-llm-xai-oauth')) problems.push(`${profileName} profile bundles omit dsh-llm-xai-oauth: ${JSON.stringify(pBundles)}`)
+    const pDump = await runNode([hostBin, '--profile', profileName, '--dump-config'], { cwd: pRoot, env: pEnv, timeout: 60_000 })
+    const pText = pDump.stdout ?? ''
+    const pHasBundle = pText.includes('# == dsh-llm-xai-oauth')
+    const pHasPlugin = pText.includes('- id: llm-xai-oauth')
+    const pHasWebSettingsClient = pText.includes('dsh-client-ui-settings-models')
+    if (pDump.code !== 0 || !pHasBundle || !pHasPlugin) problems.push(`${profileName} dump-config failed code=${pDump.code} hasBundle=${pHasBundle} hasPlugin=${pHasPlugin}`)
+    if (profileName === 'web' && !pHasWebSettingsClient) problems.push('web profile dump-config lacks the settings-models client injection')
+    result.profiles.push({
+      name: profileName,
+      installExitCode: pInstall.code,
+      installLogTail: pLog.slice(-800),
+      profileBundles: pBundles,
+      dumpExitCode: pDump.code,
+      hasBundle: pHasBundle,
+      hasPlugin: pHasPlugin,
+      hasWebSettingsClient: pHasWebSettingsClient,
+      dumpStderrBytes: Buffer.byteLength(pDump.stderr ?? ''),
+    })
   }
-  if (smokeRun.code === 0 && typeof final?.text === 'string' && final.text.includes('CI_STRICT_PROBE_OK') && smokeRun.stderr.trim().length > 0) {
-    result.smoke.stderrBytes = Buffer.byteLength(smokeRun.stderr)
+
+  // 5. Packed real Host headless smokes against a loopback-only API mock:
+  // default Chat and capability-aware Responses both use the same packed
+  // candidate and loopback-only synthetic fixture.
+  const smokeCases = [
+    { label: 'chat', apiBackend: null, delayMs: 0, expectedPath: '/v1/chat/completions', expectedToken: 'CI_STRICT_CHAT_OK', task: 'Reply with CI_STRICT_CHAT_OK', expectDelayed: false },
+    { label: 'responses', apiBackend: 'responses', delayMs: 400, expectedPath: '/v1/responses', expectedToken: 'CI_STRICT_PROBE_OK', task: 'Reply with CI_STRICT_PROBE_OK', expectDelayed: true },
+  ]
+  result.smokes = []
+  for (const smokeCase of smokeCases) {
+    const smokeRoot = join(tempRoot, `smoke-${smokeCase.label}`)
+    const home = join(smokeRoot, 'home')
+    const dshHome = join(smokeRoot, 'dsh-home')
+    const cwd = join(smokeRoot, 'cwd')
+    const tmp = join(smokeRoot, 'tmp')
+    for (const d of [home, dshHome, cwd, tmp, join(home, '.config'), join(home, '.cache'), join(home, '.local', 'share'), join(home, '.local', 'state'), join(home, '.grok-bridge')]) mkdirSync(d, { recursive: true })
+    cpSync(profilesRoot, join(dshHome, 'profiles'), { recursive: true })
+    writeFileSync(join(home, '.grok-bridge', 'auth.json'), `${JSON.stringify({
+      access_token: 'synthetic-ci-strict-probe-access-not-real', refresh_token: null,
+      expires_at: Date.now() + 3_600_000, token_type: 'Bearer',
+    }, null, 2)}\n`, { mode: 0o600 })
+    mock = createMock({ tmp }, { apiBackend: smokeCase.apiBackend, delayMs: smokeCase.delayMs })
+    await new Promise(resolve => mock.server.listen(0, '127.0.0.1', resolve))
+    const port = mock.server.address().port
+    const patchPath = join(smokeRoot, 'patch.yml')
+    writeFileSync(patchPath, `# strict packed candidate smoke overlay (no apiBackend field)\n- id: agent-default-model\n  config:\n    provider: xai\n    model: grok-4.7\n    reasoningEffort: high\n- id: llm-xai-oauth\n  config:\n    baseURL: http://127.0.0.1:${port}/v1\n    clientVersion: 1.0.98\n    clientMode: cli\n    reasoningEffort: high\n    models:\n      - id: grok-4.7\n        name: Grok 4.7\n        contextWindow: 256000\n        maxTokens: 64000\n        reasoningEfforts:\n          - off\n          - low\n          - medium\n          - high\n          - xhigh\n`)
+    const guardLog = join(smokeRoot, 'guard.log')
+    const smokeEnv = cleanBaseEnv(home, dshHome, tmp)
+    Object.assign(smokeEnv, {
+      GROK_UPSTREAM_BASE: `http://127.0.0.1:${port}/v1`,
+      GROK_OAUTH_BASE: `http://127.0.0.1:${port}/oauth`,
+      GROK_OAUTH_TOKEN_PATH: '/oauth2/token',
+      GROK_OAUTH_DEVICE_PATH: '/oauth2/device/code',
+      CI_NET_GUARD_LOG: guardLog,
+      NODE_OPTIONS: `--require ${GUARD.split(sep).join('/')}`,
+    })
+    const smokeRun = await runNode([hostBin, '--profile', 'headless', '--patch', patchPath, '--json', smokeCase.task], { cwd, env: smokeEnv, timeout: 150_000 })
+    const mockEvents = [...mock.events]
+    const mockModelsReleasedAt = mock.getModelsReleasedAt()
+    const mockDelayMs = mock.delayMs
+    await new Promise(resolve => setTimeout(resolve, 200))
+    mock.server.closeAllConnections?.()
+    await new Promise(resolve => mock.server.close(resolve))
+    mock = null
+    const parsed = []
+    for (const line of smokeRun.stdout.split('\n').filter(Boolean)) { try { parsed.push(JSON.parse(line)) } catch { /* diagnostics */ } }
+    const final = parsed.filter(event => event.type === 'final').at(-1)
+    const stepUsages = parsed.filter(event => event.type === 'status' && event.phase === 'step_end').map(event => ({ turn: event.turn, step: event.step, usage: event.usage }))
+    const events = mockEvents
+    const modelRequests = events.filter(e => e.event === 'request' && e.path === '/v1/models')
+    const responsePosts = events.filter(e => e.event === 'request' && e.method === 'POST' && e.path === '/v1/responses')
+    const chatPosts = events.filter(e => e.event === 'request' && e.method === 'POST' && e.path === '/v1/chat/completions')
+    const mainResponsePosts = responsePosts.filter(e => e.response !== 'title')
+    const mainChatPosts = chatPosts.filter(e => e.response !== 'title')
+    const mainPosts = smokeCase.expectedPath === '/v1/chat/completions' ? mainChatPosts : mainResponsePosts
+    const firstMain = mainPosts[0]
+    const firstAfterRelease = firstMain !== undefined && mockModelsReleasedAt !== null && Date.parse(firstMain.ts) >= mockModelsReleasedAt
+    const guardEntries = existsSync(guardLog) ? readFileSync(guardLog, 'utf8').split('\n').filter(Boolean).map(line => { try { return JSON.parse(line) } catch { return { kind: 'unparsable' } } }) : []
+    const guardBlocked = guardEntries.filter(entry => entry.blocked === true)
+    const smokeProblems = []
+    if (smokeRun.code !== 0) smokeProblems.push(`Host exit ${smokeRun.code}${smokeRun.error ? ` (${smokeRun.error})` : ''}`)
+    if (typeof final?.text !== 'string' || !final.text.includes(smokeCase.expectedToken)) smokeProblems.push('visible probe token missing')
+    if (smokeCase.expectedPath === '/v1/chat/completions') {
+      if (responsePosts.length !== 0) smokeProblems.push(`expected 0 Responses POST, got ${responsePosts.length}`)
+      if (mainChatPosts.length !== 1) smokeProblems.push(`expected 1 main Chat POST, got ${mainChatPosts.length}`)
+      if (!chatPosts.every(p => p.bodyShape?.hasMessages && !p.bodyShape?.hasInput)) smokeProblems.push('Chat POST body shape must be messages-only')
+    } else {
+      if (chatPosts.length !== 0) smokeProblems.push(`expected 0 Chat POST, got ${chatPosts.length}`)
+      if (mainResponsePosts.length < 1) smokeProblems.push('no main Responses POST')
+      if (!responsePosts.every(p => p.bodyShape?.hasInput && !p.bodyShape?.hasMessages)) smokeProblems.push('Responses POST body shape not input-only')
+    }
+    if (modelRequests.length !== 1) smokeProblems.push(`models GET count ${modelRequests.length} != 1`)
+    if (smokeCase.expectDelayed && !firstAfterRelease) smokeProblems.push('first main POST happened before delayed /models release')
+    if (!smokeCase.expectDelayed && mockModelsReleasedAt === null) smokeProblems.push('models catalog was not released for the Chat path')
+    if (guardBlocked.length !== 0) smokeProblems.push(`network guard blocked ${guardBlocked.length} non-loopback request(s)`)
+    if (smokeRun.stderr.trim().length > 0 && smokeRun.code !== 0) smokeProblems.push(`stderr: ${smokeRun.stderr.slice(0, 400)}`)
+    problems.push(...smokeProblems.map(message => `smoke[${smokeCase.label}]: ${message}`))
+    const smokeResult = {
+      label: smokeCase.label,
+      expectedPath: smokeCase.expectedPath,
+      command: [NODE, hostBin, '--profile', 'headless', '--patch', patchPath, '--json', smokeCase.task],
+      exitCode: smokeRun.code, signal: smokeRun.signal, error: smokeRun.error, timedOut: smokeRun.timedOut === true,
+      finalText: typeof final?.text === 'string' ? final.text : null,
+      installedPluginVersion: installedPkg?.version ?? null,
+      modelsRequestCount: modelRequests.length, modelsDelayMs: mockDelayMs,
+      modelsReleasedAt: mockModelsReleasedAt === null ? null : new Date(mockModelsReleasedAt).toISOString(),
+      responsePostCount: responsePosts.length, mainResponsePostCount: mainResponsePosts.length,
+      chatPostCount: chatPosts.length, mainChatPostCount: mainChatPosts.length,
+      firstMainPostAfterModelsRelease: firstAfterRelease,
+      firstMainPostShape: firstMain?.bodyShape ?? null,
+      stepUsages,
+      guardEntries: guardEntries.length, guardBlocked: guardBlocked.length,
+      stderr: smokeRun.stderr.slice(0, 1200),
+      problems: smokeProblems,
+    }
+    if (smokeRun.code === 0 && typeof final?.text === 'string' && final.text.includes(smokeCase.expectedToken) && smokeRun.stderr.trim().length > 0) {
+      smokeResult.stderrBytes = Buffer.byteLength(smokeRun.stderr)
+    }
+    result.smokes.push(smokeResult)
   }
   result.problems = problems
   result.status = problems.length === 0 ? 'PASS' : 'FAIL'

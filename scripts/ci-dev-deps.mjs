@@ -3,11 +3,11 @@
  * Overlay the candidate's rc.1 devDependencies with a pinned exact DSH family
  * for one CI strict-host leg, without editing package.json or package-lock.
  *
- * Usage: node scripts/ci-dev-deps.mjs --version <0.3.0-rc.4|0.3.0-rc.5>
+ * Usage: node scripts/ci-dev-deps.mjs --version <0.3.0-rc.4|0.3.0-rc.5|0.4.0-rc.1>
  */
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { readFileSync } from 'node:fs'
+import { readFileSync, rmSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -22,7 +22,7 @@ const FAMILY = [
   '@deepseek-ai/dsh-settings',
   '@deepseek-ai/dsh-timeout',
 ]
-const VERSIONS = new Set(['0.3.0-rc.1', '0.3.0-rc.4', '0.3.0-rc.5'])
+const VERSIONS = new Set(['0.3.0-rc.1', '0.3.0-rc.4', '0.3.0-rc.5', '0.4.0-rc.1'])
 const args = process.argv.slice(2)
 const idx = args.indexOf('--version')
 const version = idx === -1 ? '0.3.0-rc.1' : args[idx + 1]
@@ -32,8 +32,18 @@ const pkgPath = join(REPO_ROOT, 'package.json')
 const lockPath = join(REPO_ROOT, 'package-lock.json')
 const beforePkg = sha(pkgPath)
 const beforeLock = sha(lockPath)
-const cordisVersion = version === '0.3.0-rc.1' ? '4.2.0' : '4.2.1'
-const packages = [`@deepseek-ai/cordis@${cordisVersion}`, ...FAMILY.map(name => `${name}@${version}`)]
+const cordisVersion = version === '0.3.0-rc.1' ? '4.2.0' : version === '0.4.0-rc.1' ? '4.3.0' : '4.2.1'
+const RC1_EXTRAS = [
+  '@deepseek-ai/cordis-plugin-loader@1.3.0',
+  '@deepseek-ai/cordis-plugin-group@1.3.0',
+  '@deepseek-ai/cordis-plugin-include@1.3.0',
+  '@deepseek-ai/cordis-plugin-timer@1.4.0',
+  '@deepseek-ai/schemastery@3.21.0',
+  '@deepseek-ai/cosmokit@1.11.0',
+]
+const rc1Extras = version === '0.4.0-rc.1' ? RC1_EXTRAS : []
+if (version === '0.4.0-rc.1') rmSync(join(REPO_ROOT, 'node_modules', '@deepseek-ai'), { recursive: true, force: true })
+const packages = [`@deepseek-ai/cordis@${cordisVersion}`, ...FAMILY.map(name => `${name}@${version}`), ...rc1Extras]
 const result = spawnSync('npm', ['install', '--no-save', '--no-audit', '--no-fund', '--package-lock=false', '--ignore-scripts', ...packages], {
   cwd: REPO_ROOT,
   stdio: 'inherit',
@@ -50,6 +60,19 @@ for (const name of FAMILY) {
 }
 const cordisInstalled = JSON.parse(readFileSync(require.resolve('@deepseek-ai/cordis/package.json'), 'utf8')).version
 if (cordisInstalled !== cordisVersion) problems.push(`@deepseek-ai/cordis ${cordisInstalled} != ${cordisVersion}`)
+if (version === '0.4.0-rc.1') {
+  for (const [name, expected] of [
+    ['@deepseek-ai/schemastery', '3.21.0'],
+    ['@deepseek-ai/cosmokit', '1.11.0'],
+    ['@deepseek-ai/cordis-plugin-loader', '1.3.0'],
+    ['@deepseek-ai/cordis-plugin-group', '1.3.0'],
+    ['@deepseek-ai/cordis-plugin-include', '1.3.0'],
+    ['@deepseek-ai/cordis-plugin-timer', '1.4.0'],
+  ]) {
+    const installed = JSON.parse(readFileSync(require.resolve(`${name}/package.json`), 'utf8')).version
+    if (installed !== expected) problems.push(`${name} ${installed} != ${expected}`)
+  }
+}
 if (sha(pkgPath) !== beforePkg) problems.push('package.json changed')
 if (sha(lockPath) !== beforeLock) problems.push('package-lock.json changed')
 if (problems.length > 0) { console.error(JSON.stringify({ status: 'FAIL', version, problems }, null, 2)); process.exit(1) }
