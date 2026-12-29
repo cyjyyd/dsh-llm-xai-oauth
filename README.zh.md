@@ -246,10 +246,10 @@ journalctl --user -u dsh-llm-xai-oauth.service -n 50
 
 ## License
 
-[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
+[![License: MITNC-1.1](https://img.shields.io/badge/License-MITNC--1.1-red.svg)](LICENSE)
 
-[MIT + No Claude（MITNC-1.0）](LICENSE) 适用于项目版权持有人有权重新许可的原创材料。它是源码可用许可，不是 OSI 批准的开源许可。除第 2 节定义的当事方外，其他人仍可按其条款使用、修改和分发这些材料。
+[MIT + No Capture（MITNC-1.1）](LICENSE) 适用于项目版权持有人有权重新许可的原创材料。它是源码可用许可，不是 OSI 批准的开源许可。除第 2 节定义的当事方外，其他人仍可按其条款使用、修改和分发这些材料。
 
-第 2 节排除 Anthropic 及其关联方，以及按许可定义代表其行事的人员和系统，并保留针对这些当事方的权利（包括文本和数据挖掘）。独立第三方仍可为自己的非 Anthropic 目的选择自己的工具；这并不授予 Anthropic 对该作品的任何权利。
+第 2 节依据行为而非公司名称界定排除对象：使用公开第三方作品训练通用模型，却对公众研究施加非对称限制或对前沿能力实行非对称的 VIP 准入。具体适用范围、安全港、独立使用者例外与连续 30 天可公开核验的纠正机制，以许可正文为准。独立使用者可为自身非排除目的选择 AI 工具，但服务商仅获会话范围内的有限处理权，不获额外训练或保留权。
 
-此前已授予的 MIT 许可和第三方条款保持不变。该许可不是技术访问封锁。参见[上游 MITNC 指南](https://github.com/the-shop/mitnc)。
+此前已授予的 MIT、MITNC-1.0 许可和第三方条款保持不变。该许可不是技术访问封锁。参见[上游 MITNC-1.1 指南](https://github.com/the-shop/mitnc/tree/v1.1)。
