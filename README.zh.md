@@ -37,9 +37,9 @@ profile 换成 `web` 或 `tui` 即可。**更新必须带 `@latest`。** 写成�
 
 ## 5 分钟配好
 
-下面默认你已经能运行 `dsh`（`npm i -g @deepseek-ai/dsh`，支持 `0.2.1-rc.2` 至 `0.2.1-rc.5`，`0.2.2-rc.1`、`0.2.2-rc.3`、`0.2.2-rc.5`，以及 `0.3.0-rc.1`、`0.3.0-rc.3`、`0.3.0-rc.4`、`0.3.0-rc.5`，以及精确候选目标 `0.4.0-rc.1`；0.3.0 线需要 Node.js `^24.22.3 || >=26.13.1`，0.2.x 宿主仍支持 Node.js ≥ 22.19）。dsh `0.2.0` 与所有 `0.1.x` 已不再支持——它们的设置接口与消息结构在上游已移除。未经验证的预发布版会被拒绝。审计过程见[兼容性审计记录](https://github.com/cyjyyd/dsh-llm-xai-oauth/blob/main/docs/compatibility-audit-0.2.2-rc.1.md)，`0.3.0-rc.1` 的验证见 0.5.0 发布说明，`0.3.0-rc.3` 的验证见 0.5.1 发布说明，`0.3.0-rc.4` 与 `0.3.0-rc.5` 的验证见 0.6.0 发布说明（[英文](docs/release-notes-0.6.0.md)、[中文](docs/release-notes-0.6.0.zh.md)）。
+下面默认你已经能运行 `dsh`（`npm i -g @deepseek-ai/dsh`，支持 `0.2.1-rc.2` 至 `0.2.1-rc.5`，`0.2.2-rc.1`、`0.2.2-rc.3`、`0.2.2-rc.5`，以及 `0.3.0-rc.1`、`0.3.0-rc.3`、`0.3.0-rc.4`、`0.3.0-rc.5`，以及精确候选目标 `0.4.0-rc.1`、`0.4.0-rc.2`；0.3.0 线需要 Node.js `^24.22.3 || >=26.13.1`，0.2.x 宿主仍支持 Node.js ≥ 22.19）。dsh `0.2.0` 与所有 `0.1.x` 已不再支持——它们的设置接口与消息结构在上游已移除。未经验证的预发布版会被拒绝。审计过程见[兼容性审计记录](https://github.com/cyjyyd/dsh-llm-xai-oauth/blob/main/docs/compatibility-audit-0.2.2-rc.1.md)，`0.3.0-rc.1` 的验证见 0.5.0 发布说明，`0.3.0-rc.3` 的验证见 0.5.1 发布说明，`0.3.0-rc.4` 与 `0.3.0-rc.5` 的验证见 0.6.0 发布说明（[英文](docs/release-notes-0.6.0.md)、[中文](docs/release-notes-0.6.0.zh.md)）。
 
-已发布稳定版为 `0.6.0`；本 `0.6.1` 候选（未发布）仅新增精确 `0.4.0-rc.1` Host 目标，不扩大到任何其它 `0.4.x`。`0.6.1` 候选在没有可信目录明确声明 `api_backend: "responses"` 时仍默认走 Chat Completions；Chat 用量按 inclusive 或 split 总量归并，矛盾或非法用量保守拒绝。这些路径仅有本地合成 fixture 与 loopback mock 验证，不代表真实 xAI 线协议、订阅计费或原生 Grok Build 等价性。`0.4.0-alpha.1` 不受支持；原生 Grok CLI 不是本插件的版本 gate。
+已发布稳定版为 `0.6.1`；本 `0.6.2` 候选（未发布）新增精确 `0.4.0-rc.2` Host 目标并保留 `0.4.0-rc.1`，不扩大到任何其它 `0.4.x`。`0.6.2` 候选在没有可信目录明确声明 `api_backend: "responses"` 时仍默认走 Chat Completions；Chat 用量按 inclusive 或 split 总量归并，矛盾或非法用量保守拒绝。这些路径仅有本地合成 fixture 与 loopback mock 验证，不代表真实 xAI 线协议、订阅计费或原生 Grok Build 等价性。`0.4.0-alpha.1` 不受支持；原生 Grok CLI 不是本插件的版本 gate。
 
 ### 1. 把插件装进 profile
 

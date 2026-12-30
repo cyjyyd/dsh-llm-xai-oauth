@@ -3,7 +3,7 @@
  * Strict Host verification + packed real-entry smoke for one pinned Host.
  *
  * Usage:
- *   node scripts/ci-strict-host.mjs --version <0.3.0-rc.4|0.3.0-rc.5> \
+ *   node scripts/ci-strict-host.mjs --version <0.3.0-rc.4|0.3.0-rc.5|0.4.0-rc.1|0.4.0-rc.2> \
  *     --host-dir <installed strict Host dir> [--plugin-tgz <tgz>] [--json-out <file>]
  *
  * Checks (no compatibility exemptions anywhere):
@@ -33,7 +33,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 import { gunzipSync } from 'node:zlib'
 import http from 'node:http'
 import process from 'node:process'
-import { HOST_PINS } from './ci-install-host.mjs'
+import { HOST_PINS, PUBLISHED_ARCHIVE_PINS } from './ci-install-host.mjs'
 
 const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..')
 const GUARD = join(REPO_ROOT, 'scripts', 'ci-network-guard.cjs')
@@ -44,15 +44,15 @@ const PRIOR_RELEASES = [
   '0.2.2-rc.1', '0.2.2-rc.3', '0.2.2-rc.5',
   '0.3.0-rc.1', '0.3.0-rc.3', '0.3.0-rc.4',
 ]
-const VERIFIED_RELEASES = [...PRIOR_RELEASES, '0.3.0-rc.5', '0.4.0-rc.1'].sort()
+const VERIFIED_RELEASES = [...PRIOR_RELEASES, '0.3.0-rc.5', '0.4.0-rc.1', '0.4.0-rc.2'].sort()
 const ADMITTED_VERSIONS = [
   '0.2.1-rc.2', '0.2.1-rc.3', '0.2.1-rc.4', '0.2.1-rc.5',
   '0.2.2-rc.1', '0.2.2-rc.2', '0.2.2-rc.3', '0.2.2-rc.4', '0.2.2-rc.5',
-  '0.3.0-rc.1', '0.3.0-rc.3', '0.3.0-rc.4', '0.3.0-rc.5', '0.3.0', '0.4.0-rc.1',
+  '0.3.0-rc.1', '0.3.0-rc.3', '0.3.0-rc.4', '0.3.0-rc.5', '0.3.0', '0.4.0-rc.1', '0.4.0-rc.2',
 ]
 const REJECTED_VERSIONS = [
   '0.1.5-rc.3', '0.1.7-rc.2', '0.2.0-rc.2', '0.2.1-rc.1', '0.2.1-alpha.5',
-  '0.2.2-alpha.3', '0.2.3-rc.1', '0.3.1-rc.1', '0.4.0-alpha.1', '0.4.0-rc.2', '0.4.0', '0.4.1',
+  '0.2.2-alpha.3', '0.2.3-rc.1', '0.3.1-rc.1', '0.4.0-alpha.1', '0.4.0', '0.4.1',
 ]
 const LICENSE_SHA256 = '3604cc73ccb1f5f316f94df35fef7adb4b4f8b73faa94071f18368139a474101'
 
@@ -313,8 +313,9 @@ try {
   const badFamily = dshFamily.filter(pkg => pkg.version !== version)
   if (badFamily.length > 0) problems.push(`non-exact dsh family packages: ${badFamily.slice(0, 5).map(p => `${p.name}@${p.version}`).join(', ')}`)
   if (dshFamily.length < 350) problems.push(`dsh family package count unexpectedly low: ${dshFamily.length}`)
-  const expectedCordis = version === '0.4.0-rc.1' ? '4.3.0' : '4.2.1'
-  const expectedSchemastery = version === '0.4.0-rc.1' ? '3.21.0' : '3.20.1'
+  const isRc040 = version === '0.4.0-rc.1' || version === '0.4.0-rc.2'
+  const expectedCordis = isRc040 ? '4.3.0' : '4.2.1'
+  const expectedSchemastery = isRc040 ? '3.21.0' : '3.20.1'
   const cordisCopies = packages.filter(pkg => pkg.name === '@deepseek-ai/cordis')
   if (cordisCopies.length !== 1 || cordisCopies[0].version !== expectedCordis) problems.push(`cordis copies must be single ${expectedCordis}: ${cordisCopies.map(p => `${p.version}@${p.path}`).join(', ')}`)
   const schemasteryCopies = packages.filter(pkg => pkg.name === '@deepseek-ai/schemastery')
@@ -322,7 +323,7 @@ try {
   const cordisDirs = findCordisDirs(hostModules)
   if (cordisDirs.length !== 1) problems.push(`cordis package dirs expected 1, got ${cordisDirs.length}`)
   const hostExtras = {}
-  if (version === '0.4.0-rc.1') {
+  if (isRc040) {
     const cosmokitCopies = packages.filter(pkg => pkg.name === '@deepseek-ai/cosmokit')
     if (cosmokitCopies.length !== 1 || cosmokitCopies[0].version !== '1.11.0') problems.push(`cosmokit copies must be single 1.11.0: ${cosmokitCopies.map(p => `${p.version}@${p.path}`).join(', ')}`)
     const piAiPkg = join(hostModules, '@earendil-works', 'pi-ai', 'package.json')
@@ -356,6 +357,7 @@ try {
   if (JSON.stringify(releaseKeys) !== JSON.stringify(VERIFIED_RELEASES)) problems.push(`manifest dshReleases keys ${JSON.stringify(releaseKeys)} != ${JSON.stringify(VERIFIED_RELEASES)}`)
   if (releases['0.3.0-rc.5'] !== 'compatible') problems.push('manifest does not explicitly declare 0.3.0-rc.5 compatible')
   if (releases['0.4.0-rc.1'] !== 'compatible') problems.push('manifest does not explicitly declare 0.4.0-rc.1 compatible')
+  if (releases['0.4.0-rc.2'] !== 'compatible') problems.push('manifest does not explicitly declare 0.4.0-rc.2 compatible')
   if (releases['0.4.0-alpha.1'] !== undefined) problems.push('alpha must not be declared')
   if (typeof manifest.dsh?.compatibility?.dsh !== 'string' || manifest.dsh.compatibility.dsh.length === 0) problems.push('manifest compatibility.dsh is empty')
   const dshPeers = Object.keys(manifest.peerDependencies ?? {}).filter(name => name.startsWith('@deepseek-ai/dsh-'))
@@ -389,6 +391,7 @@ try {
     problems: gateProblems,
   }
   result.manifestReleases = releaseKeys
+  result.publishedArchivePins = PUBLISHED_ARCHIVE_PINS
 
   // 3. Pack + install into isolated profile + file-by-file verification
   if (args['plugin-tgz']) packed = { tgz: resolve(args['plugin-tgz']), packDir: null }
@@ -405,6 +408,10 @@ try {
   const sha256MatchesExpected = expectedPluginSha256 === null ? null : packSha === expectedPluginSha256
   if (expectedPluginSha256 !== null && !sha256MatchesExpected) {
     throw new Error(`pack sha256 ${packSha} != expected ${expectedPluginSha256}; refusing to install or smoke an unbound tarball`)
+  }
+  const historicalPin = Object.values(PUBLISHED_ARCHIVE_PINS).find(pin => pin.sha256 === expectedPluginSha256)
+  if (historicalPin !== undefined && historicalPin.version !== manifest.version) {
+    throw new Error(`expected plugin sha256 is the historical published ${historicalPin.version} archive; candidate ${manifest.version} must bind its own pack sha256`)
   }
   result.pack = {
     bytes: tgzBuf.length, files: tarFiles.size, sha256: packSha, sha1: sha1(tgzBuf), sri: sri(tgzBuf),

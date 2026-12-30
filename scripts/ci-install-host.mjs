@@ -2,7 +2,7 @@
 /**
  * Install the exact pinned @deepseek-ai/dsh Host tree for a CI strict-host leg.
  *
- * Usage: node scripts/ci-install-host.mjs --version <0.3.0-rc.4|0.3.0-rc.5|0.4.0-rc.1> --dir <dir>
+ * Usage: node scripts/ci-install-host.mjs --version <0.3.0-rc.4|0.3.0-rc.5|0.4.0-rc.1|0.4.0-rc.2> --dir <dir>
  *
  * The registry tarball is bound by the lock entry's sha512 integrity (which
  * npm verifies) and the installed Host package.json SHA-256 and family
@@ -15,6 +15,22 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, writeFi
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import process from 'node:process'
+
+// Immutable published release archive pins kept as explicit historical records.
+// The branch candidate gate must bind its own newly built pack SHA-256 below;
+// these historical pins are never rewritten and never substituted for it.
+export const PUBLISHED_ARCHIVE_PINS = {
+  '0.6.1': {
+    version: '0.6.1',
+    sha1: '4e301cfd07a4c1bc6f8f089f6bbd4575086de03d',
+    sha256: 'b3da272626758d85d8fcfd35a3737278726cff602256fdd2511a2af12696b9a0',
+    integrity: 'sha512-66ksvLaqqYd9K4w6mSztlS5oJZdjp/KM/JsJFmQZVqGYvjp8R7DkktoQ6Qb8bU4OE2wlF1iV4SwqsJc/LuJydA==',
+    files: 75,
+    bytes: 148311,
+    licenseSha256: '3604cc73ccb1f5f316f94df35fef7adb4b4f8b73faa94071f18368139a474101',
+    verification: 'registry.npmjs.org tarball SHA-256/SRI/fileCount/bytes and LICENSE verified immutable; version 0.6.1',
+  },
+}
 
 export const HOST_PINS = {
   '0.3.0-rc.4': {
@@ -31,6 +47,11 @@ export const HOST_PINS = {
     sha1: '2475e5f02b71d56bdaa28451397114878433368e',
     integrity: 'sha512-Z255EeeCHrUA7b/4Wp2nR0NvlpqN/rG2Yd3Axci4/7ddnvGd/gsjLcnGjVSIEDp07eav5ZRci3g16hSOmHbJfQ==',
     pkgSha256: 'fdcd0d4f848f3e881926104cfafecf4a818fdff482eb9a8ac1bcbfaef5d5c5e8',
+  },
+  '0.4.0-rc.2': {
+    sha1: 'cba542cd39ccc41c36def240825557eb2bed5e31',
+    integrity: 'sha512-n5YMXGD3N7V6EtogLmrHo7zGZvLMU6NbLnDn5yFBEaZAyGocSGbWIiLa/Yr0mksP9BAbniGJtEMszHIwIQPNyg==',
+    pkgSha256: 'd2265df79a667dcbc1a30f8ad529578636c6bd5a48b53c4d36254fda4cdbb0c5',
   },
 }
 const SHA = file => createHash('sha256').update(readFileSync(file)).digest('hex')
