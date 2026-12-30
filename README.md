@@ -285,10 +285,10 @@ cordis.patch.yml    profile bundle insert
 
 ## License
 
-[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
+[![License: MITNC-1.1](https://img.shields.io/badge/License-MITNC--1.1-red.svg)](LICENSE)
 
-[MIT + No Claude (MITNC-1.0)](LICENSE) applies to original material the project copyright holder is entitled to relicense. It is a source-available license, not an OSI-approved open-source license. Others retain permission to use, modify and distribute the material under its terms, except for the parties defined in Section 2.
+[MIT + No Capture (MITNC-1.1)](LICENSE) applies to original material the project copyright holder is entitled to relicense. It is a source-available license, not an OSI-approved open-source license. Others retain permission to use, modify and distribute the material under its terms, except for the parties defined in Section 2.
 
-Section 2 excludes Anthropic, its affiliates, and people and systems acting for it as defined in the license. It reserves rights against those parties, including text and data mining. Independent third parties may still choose their own tools for their own non-Anthropic purposes; that does not give Anthropic any rights in the work.
+Section 2 defines exclusion by conduct rather than company name: training general-purpose models on public third-party works combined with asymmetric research restrictions or asymmetric VIP gating. The license text governs safe harbors, independent-user allowances, and the 30-day publicly verifiable cure mechanism. Independent non-excluded users may choose AI tools for their own purposes; service providers receive only limited session-scoped processing rights, not additional retention or training rights.
 
-Previously granted MIT licenses and third-party terms are unchanged. The license is not a technical access block. See the [upstream MITNC guide](https://github.com/the-shop/mitnc).
+Previously granted MIT and MITNC-1.0 licenses, and third-party terms, remain unchanged. This license is not a technical access block. See the [upstream MITNC-1.1 guide](https://github.com/the-shop/mitnc/tree/v1.1).

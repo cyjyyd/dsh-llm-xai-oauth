@@ -32,6 +32,38 @@ export const PUBLISHED_ARCHIVE_PINS = {
   },
 }
 
+// Prior compatible candidate archive pin kept as an explicit historical record.
+// It is distinct from the published releases and from the active license-aligned
+// candidate. Old pins are never accepted as the current candidate pin.
+export const PRIOR_CANDIDATE_ARCHIVE_PINS = {
+  '0.6.2-pre-license': {
+    version: '0.6.2',
+    license: 'MITNC-1.0',
+    head: '686411ee07db18210a402f88919ab813262d3f58',
+    sha1: '3696a404c54f5d08795947050a1d28aa24aa88c1',
+    sha256: 'febf6eb3da726cfeeff775d27c882c6d1a3f16a923e63ad4d097e8fc5b298041',
+    integrity: 'sha512-v5zA+s27zxGI8A1EJXlVuL+EJdqYPoiXiPSIdyX/VLLZmXAN+v1J5HerxT2HrTUCnA8X2G7sNVCMkGn07gd67w==',
+    files: 75,
+    bytes: 148346,
+    licenseSha256: '3604cc73ccb1f5f316f94df35fef7adb4b4f8b73faa94071f18368139a474101',
+    verification: 'pre-license compatible candidate; exact-head CI run 52709881551 10/10; historical only',
+  },
+}
+
+/** Reject historical published or prior-candidate pins for the active candidate. */
+export function historicalCandidatePinProblem(expectedRaw, manifestVersion) {
+  const expected = String(expectedRaw ?? '').trim()
+  const published = Object.values(PUBLISHED_ARCHIVE_PINS).find(pin => pin.sha256 === expected)
+  if (published !== undefined && published.version !== manifestVersion) {
+    return `expected plugin sha256 is the historical published ${published.version} archive; candidate ${manifestVersion} must bind its own pack sha256`
+  }
+  const prior = Object.values(PRIOR_CANDIDATE_ARCHIVE_PINS).find(pin => pin.sha256 === expected)
+  if (prior !== undefined) {
+    return `expected plugin sha256 is the prior ${prior.license} ${prior.version} candidate archive; candidate ${manifestVersion} must bind its own license-aligned pack sha256`
+  }
+  return null
+}
+
 export const HOST_PINS = {
   '0.3.0-rc.4': {
     sha1: 'd8f8a28fb7d7534d44f9ef921933a0e2c9f68b28',

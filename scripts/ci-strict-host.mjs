@@ -33,7 +33,12 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 import { gunzipSync } from 'node:zlib'
 import http from 'node:http'
 import process from 'node:process'
-import { HOST_PINS, PUBLISHED_ARCHIVE_PINS } from './ci-install-host.mjs'
+import {
+  HOST_PINS,
+  PRIOR_CANDIDATE_ARCHIVE_PINS,
+  PUBLISHED_ARCHIVE_PINS,
+  historicalCandidatePinProblem,
+} from './ci-install-host.mjs'
 
 const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..')
 const GUARD = join(REPO_ROOT, 'scripts', 'ci-network-guard.cjs')
@@ -54,7 +59,10 @@ const REJECTED_VERSIONS = [
   '0.1.5-rc.3', '0.1.7-rc.2', '0.2.0-rc.2', '0.2.1-rc.1', '0.2.1-alpha.5',
   '0.2.2-alpha.3', '0.2.3-rc.1', '0.3.1-rc.1', '0.4.0-alpha.1', '0.4.0', '0.4.1',
 ]
-const LICENSE_SHA256 = '3604cc73ccb1f5f316f94df35fef7adb4b4f8b73faa94071f18368139a474101'
+const LICENSE_SHA256 = 'b3f6965611adca5d0259a542200cd12ecae6f49902a32ceea4d4e6ba01d2acdc'
+// Immutable historical record: MITNC-1.0 bytes carried by published 0.6.1 and the
+// prior pre-license 0.6.2 candidate. Active gate only accepts LICENSE_SHA256.
+const HISTORICAL_MITNC_10_LICENSE_SHA256 = '3604cc73ccb1f5f316f94df35fef7adb4b4f8b73faa94071f18368139a474101'
 
 function parseArgs(argv) {
   const out = {}
@@ -392,6 +400,7 @@ try {
   }
   result.manifestReleases = releaseKeys
   result.publishedArchivePins = PUBLISHED_ARCHIVE_PINS
+  result.priorCandidateArchivePins = PRIOR_CANDIDATE_ARCHIVE_PINS
 
   // 3. Pack + install into isolated profile + file-by-file verification
   if (args['plugin-tgz']) packed = { tgz: resolve(args['plugin-tgz']), packDir: null }
@@ -401,6 +410,7 @@ try {
   const packSha = sha256(tgzBuf)
   const licenseHash = tarFiles.get('package/LICENSE')
   if (licenseHash !== LICENSE_SHA256) problems.push(`pack LICENSE sha256 ${licenseHash} != ${LICENSE_SHA256}`)
+  if (licenseHash === HISTORICAL_MITNC_10_LICENSE_SHA256) problems.push('pack LICENSE is the historical MITNC-1.0 digest')
   const badPaths = [...tarFiles.keys()].filter(path => /^package\/(?:tests|scripts|\.github|\.git|\.tmp)\//u.test(path))
   if (badPaths.length > 0) problems.push(`pack contains forbidden paths: ${badPaths.slice(0, 5).join(', ')}`)
   if (tarFiles.size !== 75) problems.push(`pack file count ${tarFiles.size} != 75`)
@@ -409,10 +419,8 @@ try {
   if (expectedPluginSha256 !== null && !sha256MatchesExpected) {
     throw new Error(`pack sha256 ${packSha} != expected ${expectedPluginSha256}; refusing to install or smoke an unbound tarball`)
   }
-  const historicalPin = Object.values(PUBLISHED_ARCHIVE_PINS).find(pin => pin.sha256 === expectedPluginSha256)
-  if (historicalPin !== undefined && historicalPin.version !== manifest.version) {
-    throw new Error(`expected plugin sha256 is the historical published ${historicalPin.version} archive; candidate ${manifest.version} must bind its own pack sha256`)
-  }
+  const historicalProblem = historicalCandidatePinProblem(expectedPluginSha256, manifest.version)
+  if (historicalProblem !== null) throw new Error(historicalProblem)
   result.pack = {
     bytes: tgzBuf.length, files: tarFiles.size, sha256: packSha, sha1: sha1(tgzBuf), sri: sri(tgzBuf),
     licenseSha256: licenseHash,
