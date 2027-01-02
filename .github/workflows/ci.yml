@@ -22,15 +22,28 @@ jobs:
   strict-host:
     # Targeted regression matrix: the existing rc.1 devDependency legs above
     # stay as the comparison; these legs overlay the pinned rc.4/rc.5 family and
-    # the exact rc.1 candidate target, then boot the real unmodified Host from
-    # the exact official tarball. The rc.1 candidate leg is bound to its
-    # published-sha256 artifact and strictly installed through dsh plugin add.
+    # the exact rc.1/rc.2 candidate targets, then boot the real unmodified Host
+    # from the exact official tarball. The rc.1/rc.2 candidate legs are bound to
+    # the current 0.6.2 candidate pack SHA-256 and strictly installed through
+    # dsh plugin add.
+    #
+    # Historical archive pins are kept immutable and are NOT the candidate pin
+    # (see scripts/ci-install-host.mjs PUBLISHED_ARCHIVE_PINS and
+    # PRIOR_CANDIDATE_ARCHIVE_PINS):
+    #   0.6.1 published: b3da272626758d85d8fcfd35a3737278726cff602256fdd2511a2af12696b9a0
+    #          (75 files / 148,311 B; registry.npmjs.org; MITNC-1.0)
+    #   0.6.2 pre-license compatible candidate:
+    #          febf6eb3da726cfeeff775d27c882c6d1a3f16a923e63ad4d097e8fc5b298041
+    #          (75 files / 148,346 B; exact head 686411ee07db18210a402f88919ab813262d3f58; MITNC-1.0)
+    # The active 0.6.2 license-aligned candidate pack SHA-256 below (MITNC-1.1)
+    # comes from the independent clean checkout build and is never substituted
+    # with a historical hash.
     name: strict-host (${{ matrix.dsh }}, ${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
-        dsh: [0.3.0-rc.4, 0.3.0-rc.5, 0.4.0-rc.1]
+        dsh: [0.3.0-rc.4, 0.3.0-rc.5, 0.4.0-rc.1, 0.4.0-rc.2]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -56,8 +69,8 @@ jobs:
         run: |
           set -euo pipefail
           args=(--version "${{ matrix.dsh }}" --host-dir .ci-host --json-out "ci-strict-host-${{ matrix.dsh }}-${{ matrix.os }}.json")
-          if [ "${{ matrix.dsh }}" = "0.4.0-rc.1" ]; then
-            args+=(--expected-plugin-sha256 b3da272626758d85d8fcfd35a3737278726cff602256fdd2511a2af12696b9a0)
+          if [ "${{ matrix.dsh }}" = "0.4.0-rc.1" ] || [ "${{ matrix.dsh }}" = "0.4.0-rc.2" ]; then
+            args+=(--expected-plugin-sha256 7cad959e6cbeef6ee942069ea97c1df6a9acfe07d4de793e0b0fd59483cc21c6)
           fi
           node scripts/ci-strict-host.mjs "${args[@]}"
       - name: Show strict Host result

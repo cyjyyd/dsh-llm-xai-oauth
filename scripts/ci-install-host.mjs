@@ -2,7 +2,7 @@
 /**
  * Install the exact pinned @deepseek-ai/dsh Host tree for a CI strict-host leg.
  *
- * Usage: node scripts/ci-install-host.mjs --version <0.3.0-rc.4|0.3.0-rc.5|0.4.0-rc.1> --dir <dir>
+ * Usage: node scripts/ci-install-host.mjs --version <0.3.0-rc.4|0.3.0-rc.5|0.4.0-rc.1|0.4.0-rc.2> --dir <dir>
  *
  * The registry tarball is bound by the lock entry's sha512 integrity (which
  * npm verifies) and the installed Host package.json SHA-256 and family
@@ -15,6 +15,54 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, writeFi
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import process from 'node:process'
+
+// Immutable published release archive pins kept as explicit historical records.
+// The branch candidate gate must bind its own newly built pack SHA-256 below;
+// these historical pins are never rewritten and never substituted for it.
+export const PUBLISHED_ARCHIVE_PINS = {
+  '0.6.1': {
+    version: '0.6.1',
+    sha1: '4e301cfd07a4c1bc6f8f089f6bbd4575086de03d',
+    sha256: 'b3da272626758d85d8fcfd35a3737278726cff602256fdd2511a2af12696b9a0',
+    integrity: 'sha512-66ksvLaqqYd9K4w6mSztlS5oJZdjp/KM/JsJFmQZVqGYvjp8R7DkktoQ6Qb8bU4OE2wlF1iV4SwqsJc/LuJydA==',
+    files: 75,
+    bytes: 148311,
+    licenseSha256: '3604cc73ccb1f5f316f94df35fef7adb4b4f8b73faa94071f18368139a474101',
+    verification: 'registry.npmjs.org tarball SHA-256/SRI/fileCount/bytes and LICENSE verified immutable; version 0.6.1',
+  },
+}
+
+// Prior compatible candidate archive pin kept as an explicit historical record.
+// It is distinct from the published releases and from the active license-aligned
+// candidate. Old pins are never accepted as the current candidate pin.
+export const PRIOR_CANDIDATE_ARCHIVE_PINS = {
+  '0.6.2-pre-license': {
+    version: '0.6.2',
+    license: 'MITNC-1.0',
+    head: '686411ee07db18210a402f88919ab813262d3f58',
+    sha1: '3696a404c54f5d08795947050a1d28aa24aa88c1',
+    sha256: 'febf6eb3da726cfeeff775d27c882c6d1a3f16a923e63ad4d097e8fc5b298041',
+    integrity: 'sha512-v5zA+s27zxGI8A1EJXlVuL+EJdqYPoiXiPSIdyX/VLLZmXAN+v1J5HerxT2HrTUCnA8X2G7sNVCMkGn07gd67w==',
+    files: 75,
+    bytes: 148346,
+    licenseSha256: '3604cc73ccb1f5f316f94df35fef7adb4b4f8b73faa94071f18368139a474101',
+    verification: 'pre-license compatible candidate; exact-head CI run 52709881551 10/10; historical only',
+  },
+}
+
+/** Reject historical published or prior-candidate pins for the active candidate. */
+export function historicalCandidatePinProblem(expectedRaw, manifestVersion) {
+  const expected = String(expectedRaw ?? '').trim()
+  const published = Object.values(PUBLISHED_ARCHIVE_PINS).find(pin => pin.sha256 === expected)
+  if (published !== undefined && published.version !== manifestVersion) {
+    return `expected plugin sha256 is the historical published ${published.version} archive; candidate ${manifestVersion} must bind its own pack sha256`
+  }
+  const prior = Object.values(PRIOR_CANDIDATE_ARCHIVE_PINS).find(pin => pin.sha256 === expected)
+  if (prior !== undefined) {
+    return `expected plugin sha256 is the prior ${prior.license} ${prior.version} candidate archive; candidate ${manifestVersion} must bind its own license-aligned pack sha256`
+  }
+  return null
+}
 
 export const HOST_PINS = {
   '0.3.0-rc.4': {
@@ -31,6 +79,11 @@ export const HOST_PINS = {
     sha1: '2475e5f02b71d56bdaa28451397114878433368e',
     integrity: 'sha512-Z255EeeCHrUA7b/4Wp2nR0NvlpqN/rG2Yd3Axci4/7ddnvGd/gsjLcnGjVSIEDp07eav5ZRci3g16hSOmHbJfQ==',
     pkgSha256: 'fdcd0d4f848f3e881926104cfafecf4a818fdff482eb9a8ac1bcbfaef5d5c5e8',
+  },
+  '0.4.0-rc.2': {
+    sha1: 'cba542cd39ccc41c36def240825557eb2bed5e31',
+    integrity: 'sha512-n5YMXGD3N7V6EtogLmrHo7zGZvLMU6NbLnDn5yFBEaZAyGocSGbWIiLa/Yr0mksP9BAbniGJtEMszHIwIQPNyg==',
+    pkgSha256: 'd2265df79a667dcbc1a30f8ad529578636c6bd5a48b53c4d36254fda4cdbb0c5',
   },
 }
 const SHA = file => createHash('sha256').update(readFileSync(file)).digest('hex')

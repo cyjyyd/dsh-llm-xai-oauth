@@ -37,9 +37,9 @@ profile 换成 `web` 或 `tui` 即可。**更新必须带 `@latest`。** 写成�
 
 ## 5 分钟配好
 
-下面默认你已经能运行 `dsh`（`npm i -g @deepseek-ai/dsh`，支持 `0.2.1-rc.2` 至 `0.2.1-rc.5`，`0.2.2-rc.1`、`0.2.2-rc.3`、`0.2.2-rc.5`，以及 `0.3.0-rc.1`、`0.3.0-rc.3`、`0.3.0-rc.4`、`0.3.0-rc.5`，以及精确候选目标 `0.4.0-rc.1`；0.3.0 线需要 Node.js `^24.22.3 || >=26.13.1`，0.2.x 宿主仍支持 Node.js ≥ 22.19）。dsh `0.2.0` 与所有 `0.1.x` 已不再支持——它们的设置接口与消息结构在上游已移除。未经验证的预发布版会被拒绝。审计过程见[兼容性审计记录](https://github.com/cyjyyd/dsh-llm-xai-oauth/blob/main/docs/compatibility-audit-0.2.2-rc.1.md)，`0.3.0-rc.1` 的验证见 0.5.0 发布说明，`0.3.0-rc.3` 的验证见 0.5.1 发布说明，`0.3.0-rc.4` 与 `0.3.0-rc.5` 的验证见 0.6.0 发布说明（[英文](docs/release-notes-0.6.0.md)、[中文](docs/release-notes-0.6.0.zh.md)）。
+下面默认你已经能运行 `dsh`（`npm i -g @deepseek-ai/dsh`，支持 `0.2.1-rc.2` 至 `0.2.1-rc.5`，`0.2.2-rc.1`、`0.2.2-rc.3`、`0.2.2-rc.5`，以及 `0.3.0-rc.1`、`0.3.0-rc.3`、`0.3.0-rc.4`、`0.3.0-rc.5`，以及精确候选目标 `0.4.0-rc.1`、`0.4.0-rc.2`；0.3.0 线需要 Node.js `^24.22.3 || >=26.13.1`，0.2.x 宿主仍支持 Node.js ≥ 22.19）。dsh `0.2.0` 与所有 `0.1.x` 已不再支持——它们的设置接口与消息结构在上游已移除。未经验证的预发布版会被拒绝。审计过程见[兼容性审计记录](https://github.com/cyjyyd/dsh-llm-xai-oauth/blob/main/docs/compatibility-audit-0.2.2-rc.1.md)，`0.3.0-rc.1` 的验证见 0.5.0 发布说明，`0.3.0-rc.3` 的验证见 0.5.1 发布说明，`0.3.0-rc.4` 与 `0.3.0-rc.5` 的验证见 0.6.0 发布说明（[英文](docs/release-notes-0.6.0.md)、[中文](docs/release-notes-0.6.0.zh.md)）。
 
-已发布稳定版为 `0.6.0`；本 `0.6.1` 候选（未发布）仅新增精确 `0.4.0-rc.1` Host 目标，不扩大到任何其它 `0.4.x`。`0.6.1` 候选在没有可信目录明确声明 `api_backend: "responses"` 时仍默认走 Chat Completions；Chat 用量按 inclusive 或 split 总量归并，矛盾或非法用量保守拒绝。这些路径仅有本地合成 fixture 与 loopback mock 验证，不代表真实 xAI 线协议、订阅计费或原生 Grok Build 等价性。`0.4.0-alpha.1` 不受支持；原生 Grok CLI 不是本插件的版本 gate。
+已发布稳定版为 `0.6.1`；本 `0.6.2` 候选（未发布）新增精确 `0.4.0-rc.2` Host 目标并保留 `0.4.0-rc.1`，不扩大到任何其它 `0.4.x`。`0.6.2` 候选在没有可信目录明确声明 `api_backend: "responses"` 时仍默认走 Chat Completions；Chat 用量按 inclusive 或 split 总量归并，矛盾或非法用量保守拒绝。这些路径仅有本地合成 fixture 与 loopback mock 验证，不代表真实 xAI 线协议、订阅计费或原生 Grok Build 等价性。`0.4.0-alpha.1` 不受支持；原生 Grok CLI 不是本插件的版本 gate。
 
 ### 1. 把插件装进 profile
 
@@ -246,10 +246,10 @@ journalctl --user -u dsh-llm-xai-oauth.service -n 50
 
 ## License
 
-[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
+[![License: MITNC-1.1](https://img.shields.io/badge/License-MITNC--1.1-red.svg)](LICENSE)
 
-[MIT + No Claude（MITNC-1.0）](LICENSE) 适用于项目版权持有人有权重新许可的原创材料。它是源码可用许可，不是 OSI 批准的开源许可。除第 2 节定义的当事方外，其他人仍可按其条款使用、修改和分发这些材料。
+[MIT + No Capture（MITNC-1.1）](LICENSE) 适用于项目版权持有人有权重新许可的原创材料。它是源码可用许可，不是 OSI 批准的开源许可。除第 2 节定义的当事方外，其他人仍可按其条款使用、修改和分发这些材料。
 
-第 2 节排除 Anthropic 及其关联方，以及按许可定义代表其行事的人员和系统，并保留针对这些当事方的权利（包括文本和数据挖掘）。独立第三方仍可为自己的非 Anthropic 目的选择自己的工具；这并不授予 Anthropic 对该作品的任何权利。
+第 2 节依据行为而非公司名称界定排除对象：使用公开第三方作品训练通用模型，却对公众研究施加非对称限制或对前沿能力实行非对称的 VIP 准入。具体适用范围、安全港、独立使用者例外与连续 30 天可公开核验的纠正机制，以许可正文为准。独立使用者可为自身非排除目的选择 AI 工具，但服务商仅获会话范围内的有限处理权，不获额外训练或保留权。
 
-此前已授予的 MIT 许可和第三方条款保持不变。该许可不是技术访问封锁。参见[上游 MITNC 指南](https://github.com/the-shop/mitnc)。
+此前已授予的 MIT、MITNC-1.0 许可和第三方条款保持不变。该许可不是技术访问封锁。参见[上游 MITNC-1.1 指南](https://github.com/the-shop/mitnc/tree/v1.1)。

@@ -42,12 +42,12 @@ Swap `headless` for `web` or `tui`. **Updates must use `@latest`.** A bare
 ## Setup in five minutes
 
 You need Node.js ≥ 22.19 on the 0.2.x line; DSH `0.3.0` requires Node.js `^24.22.3 || >=26.13.1`. Install the DeepSeek Harness CLI (`npm i -g @deepseek-ai/dsh`).
-Supported on `0.2.1-rc.2` through `0.2.1-rc.5`, on `0.2.2-rc.1`, `0.2.2-rc.3` and `0.2.2-rc.5`, and on `0.3.0-rc.1`, `0.3.0-rc.3`, `0.3.0-rc.4`, `0.3.0-rc.5` and the exact `0.4.0-rc.1` candidate target — the 0.2.2 line is what the
+Supported on `0.2.1-rc.2` through `0.2.1-rc.5`, on `0.2.2-rc.1`, `0.2.2-rc.3` and `0.2.2-rc.5`, and on `0.3.0-rc.1`, `0.3.0-rc.3`, `0.3.0-rc.4`, `0.3.0-rc.5` and the exact `0.4.0-rc.1` / `0.4.0-rc.2` candidate targets — the 0.2.2 line is what the
 Windows and macOS desktop builds shipped before 0.3.0. dsh `0.2.0` and every `0.1.x` release have been dropped: their settings API and message shapes are gone upstream.
 Prereleases of a supported line that were never verified are rejected. See the
 [compatibility audit](https://github.com/cyjyyd/dsh-llm-xai-oauth/blob/main/docs/compatibility-audit-0.2.2-rc.1.md), the 0.5.0 release notes for the `0.3.0-rc.1` validation, the 0.5.1 release notes for the `0.3.0-rc.3` validation, and the 0.6.0 release notes for the `0.3.0-rc.4` and `0.3.0-rc.5` validations ([English](docs/release-notes-0.6.0.md), [中文](docs/release-notes-0.6.0.zh.md)).
 
-Published stable is `0.6.0`; this `0.6.1` candidate (unpublished) adds the exact `0.4.0-rc.1` Host target without widening to any other `0.4.x`. The `0.6.1` candidate keeps Chat Completions as the default unless a trusted catalog entry explicitly declares `api_backend: "responses"`; Chat usage percentages are normalized as inclusive or split totals, and contradictory or malformed usage is rejected. These paths are verified with local synthetic fixtures and loopback mocks only — not real xAI wire, subscription-billing, or native Grok Build equivalence. `0.4.0-alpha.1` is not supported; the native Grok CLI is not a version gate for this plugin.
+Published stable is `0.6.1`; this `0.6.2` candidate (unpublished) adds the exact `0.4.0-rc.2` Host target while retaining `0.4.0-rc.1`, without widening to any other `0.4.x`. The `0.6.2` candidate keeps Chat Completions as the default unless a trusted catalog entry explicitly declares `api_backend: "responses"`; Chat usage percentages are normalized as inclusive or split totals, and contradictory or malformed usage is rejected. These paths are verified with local synthetic fixtures and loopback mocks only — not real xAI wire, subscription-billing, or native Grok Build equivalence. `0.4.0-alpha.1` is not supported; the native Grok CLI is not a version gate for this plugin.
 
 ### 1. Add the plugin to a profile
 
@@ -285,10 +285,10 @@ cordis.patch.yml    profile bundle insert
 
 ## License
 
-[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
+[![License: MITNC-1.1](https://img.shields.io/badge/License-MITNC--1.1-red.svg)](LICENSE)
 
-[MIT + No Claude (MITNC-1.0)](LICENSE) applies to original material the project copyright holder is entitled to relicense. It is a source-available license, not an OSI-approved open-source license. Others retain permission to use, modify and distribute the material under its terms, except for the parties defined in Section 2.
+[MIT + No Capture (MITNC-1.1)](LICENSE) applies to original material the project copyright holder is entitled to relicense. It is a source-available license, not an OSI-approved open-source license. Others retain permission to use, modify and distribute the material under its terms, except for the parties defined in Section 2.
 
-Section 2 excludes Anthropic, its affiliates, and people and systems acting for it as defined in the license. It reserves rights against those parties, including text and data mining. Independent third parties may still choose their own tools for their own non-Anthropic purposes; that does not give Anthropic any rights in the work.
+Section 2 defines exclusion by conduct rather than company name: training general-purpose models on public third-party works combined with asymmetric research restrictions or asymmetric VIP gating. The license text governs safe harbors, independent-user allowances, and the 30-day publicly verifiable cure mechanism. Independent non-excluded users may choose AI tools for their own purposes; service providers receive only limited session-scoped processing rights, not additional retention or training rights.
 
-Previously granted MIT licenses and third-party terms are unchanged. The license is not a technical access block. See the [upstream MITNC guide](https://github.com/the-shop/mitnc).
+Previously granted MIT and MITNC-1.0 licenses, and third-party terms, remain unchanged. This license is not a technical access block. See the [upstream MITNC-1.1 guide](https://github.com/the-shop/mitnc/tree/v1.1).
